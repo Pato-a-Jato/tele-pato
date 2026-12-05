@@ -1,10 +1,11 @@
 // Camada de comunicacao MQTT/AWS do Pato a Jato.
 // O modem e o PubSubClient sao acessados exclusivamente por este modulo.
 
-#define TINY_GSM_MODEM_A7672X
+#define TINY_GSM_MODEM_SIM7000SSL
 #define SerialMon Serial
 #define SerialAT Serial1
 #define TINY_GSM_DEBUG SerialMon
+// #define DUMP_AT_COMMANDS
 
 #include <Arduino.h>
 #include <TinyGsmClient.h>
@@ -15,24 +16,30 @@
 #include "mqtt-config.h"
 #include "secrets.h"
 
-// LilyGO T-A7670E R2
-static constexpr int MODEM_RESET_PIN = 5;
+// LilyGO T-SIM7000G ESP32
 static constexpr int MODEM_PWRKEY_PIN = 4;
-static constexpr int MODEM_POWER_ON_PIN = 12;
-static constexpr int MODEM_TX_PIN = 26;
-static constexpr int MODEM_RX_PIN = 27;
-static constexpr int MODEM_RESET_LEVEL = HIGH;
+static constexpr int MODEM_DTR_PIN = 25;
+static constexpr int MODEM_RX_PIN = 26;
+static constexpr int MODEM_TX_PIN = 27;
+static constexpr int BOARD_LED_PIN = 12;
+static constexpr uint32_t MODEM_PWRKEY_PULSE_MS = 1000;
 
 static constexpr uint8_t TLS_MUX = 0;
 static constexpr uint16_t MQTT_KEEP_ALIVE_SECONDS = 60;
 static constexpr uint16_t MQTT_SOCKET_TIMEOUT_SECONDS = 30;
 static constexpr uint16_t MQTT_BUFFER_SIZE = 512;
 
-static const char NOME_CA_CERT[] = "AmazonRootCA1.pem";
-static const char NOME_CLIENT_CERT[] = "certificate.pem";
-static const char NOME_CLIENT_KEY[] = "private-key.pem";
+static const char NOME_CA_CERT[] = "rootCA.pem";
+static const char NOME_CLIENT_CERT[] = "client.crt";
+static const char NOME_CLIENT_KEY[] = "client.key";
 
+#ifdef DUMP_AT_COMMANDS
+#include <StreamDebugger.h>
+static StreamDebugger debugger(SerialAT, SerialMon);
+static TinyGsm modem(debugger);
+#else
 static TinyGsm modem(SerialAT);
+#endif
 static TinyGsmClientSecure secureClient(modem, TLS_MUX);
 static PubSubClient mqtt(secureClient);
 
@@ -69,48 +76,51 @@ static bool conectarDadosCelulares() {
   return true;
 }
 
+static void pulsarPwrKey() {
+  digitalWrite(MODEM_PWRKEY_PIN, LOW);
+  delay(100);
+  digitalWrite(MODEM_PWRKEY_PIN, HIGH);
+  delay(MODEM_PWRKEY_PULSE_MS);
+  digitalWrite(MODEM_PWRKEY_PIN, LOW);
+}
+
 bool inicializarModem() {
   if (!modemHardwareInicializado) {
-    SerialMon.println("Inicializando LilyGO T-A7670E R2...");
+    SerialMon.println("Inicializando LilyGO T-SIM7000G...");
 
-    // IO12 deve permanecer HIGH para manter a alimentacao da placa.
-    pinMode(MODEM_POWER_ON_PIN, OUTPUT);
-    digitalWrite(MODEM_POWER_ON_PIN, HIGH);
-    delay(500);
+    pinMode(BOARD_LED_PIN, OUTPUT);
+    digitalWrite(BOARD_LED_PIN, HIGH);
 
-    // Reset do A7670E.
-    pinMode(MODEM_RESET_PIN, OUTPUT);
-    digitalWrite(MODEM_RESET_PIN, !MODEM_RESET_LEVEL);
-    delay(100);
-    digitalWrite(MODEM_RESET_PIN, MODEM_RESET_LEVEL);
-    delay(200);
-    digitalWrite(MODEM_RESET_PIN, !MODEM_RESET_LEVEL);
-    delay(200);
+    // DTR em LOW impede que a UART do SIM7000G entre em sleep.
+    pinMode(MODEM_DTR_PIN, OUTPUT);
+    digitalWrite(MODEM_DTR_PIN, LOW);
 
-    // Pulso PWRKEY para ligar o modem.
     pinMode(MODEM_PWRKEY_PIN, OUTPUT);
     digitalWrite(MODEM_PWRKEY_PIN, LOW);
-    delay(100);
-    digitalWrite(MODEM_PWRKEY_PIN, HIGH);
-    delay(1500);
-    digitalWrite(MODEM_PWRKEY_PIN, LOW);
 
-    // Buffer recomendado para recepcao UART no ESP32 com TinyGSM2.
     SerialAT.setRxBufferSize(4096);
     SerialAT.begin(115200, SERIAL_8N1, MODEM_RX_PIN, MODEM_TX_PIN);
-    delay(6000);
+
+    // PWRKEY no SIM7000G e toggle (~1s liga, >=1.2s desliga): so pulsa se nao responder AT.
+    if (!modem.testAT(1000)) {
+      pulsarPwrKey();
+      bool respondeu = false;
+      for (int tentativa = 0; tentativa < 20; tentativa++) {
+        if (modem.testAT(1000)) {
+          respondeu = true;
+          break;
+        }
+      }
+      if (!respondeu) {
+        SerialMon.println("Falha: SIM7000G sem resposta AT!");
+        return false;
+      }
+    }
 
     SerialMon.println("Inicializando modem...");
     if (!modem.init()) {
       SerialMon.println("Falha ao inicializar o modem!");
       return false;
-    }
-
-    // Garante codigos de resposta textuais.
-    SerialAT.println("ATV1");
-    delay(200);
-    while (SerialAT.available()) {
-      SerialMon.write(SerialAT.read());
     }
 
     SerialMon.print("Modem: ");
@@ -139,16 +149,34 @@ bool configurarMQTT() {
     return false;
   }
 
-  SerialMon.println("Associando identidade X.509 ao cliente TLS...");
+  SerialMon.println("Provisionando/associando identidade X.509 no SIM7000G...");
 
-  // Os tres arquivos ja devem estar gravados no armazenamento de
-  // certificados do A7670E
-  // A TinyGSM2associa os arquivos e configura authmode=2
-  // (autenticacao mutua) ao abrir o socket seguro.
-  if (!secureClient.setCertificate(NOME_CA_CERT)) {
-    SerialMon.println("Falha ao associar Amazon Root CA 1!");
+  if (!secureClient.addCertificate(
+        NOME_CA_CERT, AWS_SERVER_CERTIFICATE,
+        static_cast<uint16_t>(strlen(AWS_SERVER_CERTIFICATE)))) {
+    SerialMon.println("Falha ao gravar Amazon Root CA 1 no modem!");
     return false;
   }
+
+  if (!secureClient.addCertificate(
+        NOME_CLIENT_CERT, AWS_CLIENT_CERTIFICATE,
+        static_cast<uint16_t>(strlen(AWS_CLIENT_CERTIFICATE)))) {
+    SerialMon.println("Falha ao gravar certificado do dispositivo no modem!");
+    return false;
+  }
+
+  if (!secureClient.addCertificate(
+        NOME_CLIENT_KEY, AWS_CLIENT_PRIVATE_KEY,
+        static_cast<uint16_t>(strlen(AWS_CLIENT_PRIVATE_KEY)))) {
+    SerialMon.println("Falha ao gravar chave privada no modem!");
+    return false;
+  }
+
+  // shortcut: teste de isolamento sem cacert para verificar erro 26 (wildcard CN no CAOPEN do SIM7000G); manter mTLS via clientcert
+  // if (!secureClient.setCertificate(NOME_CA_CERT)) {
+  //   SerialMon.println("Falha ao associar Amazon Root CA 1!");
+  //   return false;
+  // }
 
   if (!secureClient.setClientCredentials(NOME_CLIENT_CERT, NOME_CLIENT_KEY)) {
     SerialMon.println("Falha ao associar certificado/chave do dispositivo!");

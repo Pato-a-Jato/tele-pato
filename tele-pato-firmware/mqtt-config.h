@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Inicializa o A7670E, registra na rede celular e conecta ao APN.
+// Inicializa o modem celular, registra na rede e conecta ao APN.
 bool inicializarModem();
 
 // Associa os certificados ja provisionados e configura o PubSubClient.
