@@ -1,6 +1,6 @@
 # Guia Técnico de Portabilidade: LilyGo T-A7670E-FASE ↔ LilyGo T-SIM7000G (ESP32)
 
-Referência consolidada a partir do port realizado na branch `teste-SIM7000G` do repositório `tele-pato` (ESP32 + TinyGSM2 + PubSubClient + AWS IoT Core + MCP2515 CAN + Protocolo PJ v2).
+Referência consolidada a partir dos ports e evoluções nas branches `teste-SIM7000G` e `SIM7000-PJ-V3` do repositório `tele-pato` (ESP32 + TinyGSM2 + PubSubClient + AWS IoT Core + MCP2515 CAN + GNSS + Protocolo PJ v3 unificado em tópico único).
 
 ---
 
@@ -63,6 +63,7 @@ Referência consolidada a partir do port realizado na branch `teste-SIM7000G` do
 | **Abertura do Socket TLS** | `+CCHSTART` → `+CCHSSLCFG` → `+CCHOPEN=<mux>,"<host>",8883,2` | `+CACID=<mux>` → `+CAOPEN=<mux>,"<host>",8883` |
 | **Envio de Dados** | `+CCHSEND=<mux>,<len>` → aguarda `+CCHSEND:` | `+CASEND=<mux>,<len>` → aguarda `OK` direto |
 | **Leitura de Dados** | `+CCHRECV=<mux>,<len>` | `+CARECV=<mux>,<len>` |
+| **GNSS / GPS** | `AT+CGNSSPWR=1` / `AT+CGNSSINFO` (1 Hz; **não implementado** no `TinyGsmClientA7672x.h`) | `AT+CGPIO=0,48,1,1` → `+CGNSPWR=1` / `+CGNSINF` via `modem.enableGPS()` e `modem.getGPS()` (1 Hz) |
 
 ### Correções Aplicadas no Driver `TinyGsmClientSIM7000SSL.h`
 1. **Suporte a mTLS X.509:** adicionados `addCertificate`, `deleteCertificate` e `setClientCredentials` em `GsmClientSecureSIM7000SSL`, além da conversão automática (`+CSSLCFG="convert"`) uma vez por ciclo de `init()`.
@@ -88,7 +89,7 @@ Referência consolidada a partir do port realizado na branch `teste-SIM7000G` do
 ## 6. Limitação Conhecida (`+CAOPEN: 0,26`) e Caminho para Produção
 
 - **Comportamento observado:** no módulo com firmware `1529B08SIM7000G` (`QCN: MDM9206_TX3.0.SIM7000G_P1.03_20220415`), mesmo com RTC válido (`26/12/05`), SNI configurado e certificados convertidos com `OK`, o comando `AT+CAOPEN` falha com código **`26`** (*Certificate's common name does not match and time expired*) ao validar o certificado *wildcard* da AWS (`*.iot.us-east-2.amazonaws.com`) via `cacert`.
-- **Isolamento validado em bancada:** omitindo `secureClient.setCertificate(NOME_CA_CERT)` e mantendo `clientcert` + `client.key` + `sni`, o handshake conclui (`+CAOPEN: 0,0`), conecta ao AWS IoT Core e publica pacotes binários PJ v2 de 40 bytes normalmente.
+- **Isolamento validado em bancada:** omitindo `secureClient.setCertificate(NOME_CA_CERT)` e mantendo `clientcert` + `client.key` + `sni`, o handshake conclui (`+CAOPEN: 0,0`), conecta ao AWS IoT Core e publica pacotes binários normalmente.
 - **Risco em produção:** sem `cacert`, o dispositivo prova sua identidade para a AWS (mTLS do cliente), mas **não valida o certificado do servidor** (exposto a MITM).
 - **Soluções definitivas para produção no SIM7000G:**
   1. Atualizar o firmware do SIM7000G para `1529B11SIM7000G` / `QCN: MDM9206_TX3.0.SIM7000G_P1.03C_20240911` (versão validada pela LilyGO com AWS IoT Core).
@@ -98,11 +99,13 @@ Referência consolidada a partir do port realizado na branch `teste-SIM7000G` do
 
 ## 7. Arquivos Alterados e Sincronização na Arduino IDE
 
-Arquivos modificados na branch `teste-SIM7000G` (`tele-pato`):
+Arquivos modificados/mantidos nas branches `teste-SIM7000G` e `SIM7000-PJ-V3` (`tele-pato`):
 - `TinyGSM2/src/TinyGsmClientSIM7000SSL.h` — mTLS, FS de certificados, correções de `+CNCFG` e `+CASEND`.
-- `tele-pato-firmware/mqtt-config.cpp` — troca para `TINY_GSM_MODEM_SIM7000SSL`, pinagem/boot do SIM7000G, provisionamento automático dos PEMs de `secrets.h` e toggle `// #define DUMP_AT_COMMANDS`.
-- `tele-pato-firmware/mqtt-config.h` — ajuste de comentário genérico do modem.
-- `tele-pato-firmware/tele-pato-firmware.ino` — remoção de macros órfãs do A7670E e inclusão da flag `#define SIMULAR_CAN 0` (`1` para testar sem MCP2515).
+- `tele-pato-firmware/protocolo-pj.h` e `protocolo-pj.cpp` — struct `DadosGPS` e `montaPacotePJv3()` (pacote unificado de **62 bytes** big-endian: 8 B header + 32 B CAN + 22 B GPS).
+- `tele-pato-firmware/mqtt-config.h` e `mqtt-config.cpp` — macro `TINY_GSM_MODEM_SIM7000SSL`, pinagem/boot do SIM7000G, provisionamento dos PEMs de `secrets.h`, `inicializarGPS()`, `lerGPS()`, `publicarMQTTBinario()` em tópico único (`MQTT_TOPIC_TELEMETRIA_AWS`) e toggle `// #define DUMP_AT_COMMANDS`.
+- `tele-pato-firmware/tele-pato-firmware.ino` — fila unitária `AmostraCAN` (`sequencia` + 32 B CAN), montagem do pacote PJ v3 (CAN + GPS) na task `MQTT_TX` (Core 0) a cada `5000 ms`, e flags `#define SIMULAR_CAN` e `#define SIMULAR_GPS`.
+- `tele-pato-firmware/secrets_example.h` — modelo atualizado para tópico único (`"NOME_DA_THING/telemetria"`).
+- `lambda_function.py` e `test_lambda_function.py` — decodificador PJ v3 unificado (`62 bytes`), roteamento do tópico único `<device_id>/telemetria`, gravação unificada no DynamoDB (`pk = "{device_id}#TELEMETRIA#{date}"`) e testes unitários.
 
 > **Importante (Arduino IDE):** sempre que alterar qualquer arquivo em `tele-pato/TinyGSM2/`, copie a pasta completa para `C:\Users\isaqu\Documents\Arduino\libraries\TinyGSM2` (ou compile via `arduino-cli --library "...\tele-pato\TinyGSM2"`), caso contrário a IDE compilará contra a cópia desatualizada.
 
@@ -111,24 +114,73 @@ Arquivos modificados na branch `teste-SIM7000G` (`tele-pato`):
 ## 8. Controles Rápidos para Testes Futuros
 
 - **Dump de comandos AT (`mqtt-config.cpp`):** descomentar `// #define DUMP_AT_COMMANDS` para inspecionar todo o tráfego AT/URC via `StreamDebugger` na Serial. *(Atenção: imprime o conteúdo dos PEMs caso sejam gravados na flash durante a execução).*
-- **Simulação CAN sem MCP2515 (`tele-pato-firmware.ino`):** alterar `#define SIMULAR_CAN 0` para `1` para gerar amostras PJ v2 válidas (40 bytes *big-endian*, marcadores `0x1B00` e `0x1EFC`) a cada `1 s` e publicar a cada `5 s`.
+- **Simulação CAN sem MCP2515 (`tele-pato-firmware.ino`):** definir `#define SIMULAR_CAN 1` para gerar os 32 bytes CAN válidos (marcadores `0x1B00` e `0x1EFC`) a cada `1 s` e pular `SPI`/`CAN0.begin()`/`attachInterrupt()`.
+- **Simulação GPS sem satélite (`tele-pato-firmware.ino`):** definir `#define SIMULAR_GPS 1` para gerar um trajeto circular de 36 passos em Pato Branco (`fix = 1`, `satelites = 9`, `utc_epoch` avançando a cada `5 s`) e pular `inicializarGPS()`.
+  - *Combinações de bancada (sem MCP2515):* use `SIMULAR_CAN 1` + `SIMULAR_GPS 1` para validar gráficos + mapa, ou `SIMULAR_CAN 1` + `SIMULAR_GPS 0` para validar CAN simulada com GPS real (sem fix indoor, publica `gps.fix = 0` normalmente). Não use `SIMULAR_CAN 0` sem MCP2515 conectado, pois o `setup()` aguarda o MCP2515 e o pacote único só publica com amostra CAN na fila.
+- **Testes locais da Lambda:** executar `python -m unittest test_lambda_function.py -v` na raiz de `tele-pato` para validar decodificação PJ v3 (com e sem fix), idempotência e rejeições antes de subir para a AWS.
 
 ---
 
-## 9. Checklist para Futuros Ports
+## 9. Checklist para Portabilidade (`T-A7670E-FASE` ↔ `T-SIM7000G`)
 
-- [ ] Conferir no repositório oficial `LilyGo-Modem-Series` (`utilities.h` + esquemático) a pinagem exata: `TX`, `RX`, `PWRKEY`, `RESET`, `POWER_ON`, `DTR` e conflitos com SPI/SD.
-- [ ] Verificar tempos de pulso de `PWRKEY` (ligar vs desligar) e se o modem precisa de checagem `testAT()` antes de pulsar.
-- [ ] Atualizar a macro `TINY_GSM_MODEM_*` em `mqtt-config.cpp` e sincronizar `TinyGSM2` na pasta `libraries` da Arduino IDE.
-- [ ] Confirmar suporte a mTLS no driver escolhido (`addCertificate`, `setCertificate`, `setClientCredentials`, SNI e TLS 1.2).
-- [ ] Confirmar formato da chave privada em `secrets.h` (`RSA PRIVATE KEY` para SIM7000G).
-- [ ] Validar com `DUMP_AT_COMMANDS`: registro celular (`+CEREG`/`+CGREG`), IP (`+CNACT?`/`+CGPADDR`), hora (`+CCLK?`), abertura TLS (`+CAOPEN: 0,0` / `+CCHOPEN: 0,0`) e publicação MQTT.
-- [ ] Antes de ir para pista/produção: desativar `DUMP_AT_COMMANDS`, definir `SIMULAR_CAN 0`, e reabilitar a validação de `cacert`.
+- [ ] Conferir no repositório oficial `LilyGo-Modem-Series` (`utilities.h` + esquemático) a pinagem exata: `TX`, `RX` (**invertidos entre A7670E e SIM7000G**), `PWRKEY`, `RESET`, `POWER_ON`/`LED`, `DTR` e conflitos com SPI/SD.
+- [ ] Ajustar sequência de boot em `mqtt-config.cpp`: `POWER_ON` (`GPIO 12`) + `RESET` (`GPIO 5`) na T-A7670E vs `DTR` (`GPIO 25` em `LOW`) + checagem `modem.testAT()` antes de pulsar `PWRKEY` na T-SIM7000G.
+- [ ] Atualizar a macro `TINY_GSM_MODEM_*` em `mqtt-config.cpp` (`TINY_GSM_MODEM_A7672X` ou `TINY_GSM_MODEM_SIM7000SSL`) e sincronizar `TinyGSM2` na pasta `libraries` da Arduino IDE.
+- [ ] Confirmar suporte a mTLS no driver escolhido (`addCertificate`, `setCertificate`, `setClientCredentials`, SNI e TLS 1.2) e formato da chave privada em `secrets.h` (**PKCS#1 `RSA PRIVATE KEY`** obrigatório no SIM7000G).
+- [ ] Adaptar `inicializarGPS()` e `lerGPS()` ao modem-alvo (ver Seção 10.4): `AT+CGPIO=0,48,1,1` + `modem.enableGPS()`/`modem.getGPS()` na T-SIM7000G **ou** `AT+CGNSSPWR=1` + `AT+CGNSSINFO` na T-A7670E-FASE (convertendo velocidade de nós para km/h).
+- [ ] Conferir em `secrets.h` o tópico único `MQTT_TOPIC_TELEMETRIA_AWS` no formato `"<device_id>/telemetria"` (sem `/can` nem `/gps`), alinhado à IoT Policy e à IoT Rule da AWS.
+- [ ] Validar com `DUMP_AT_COMMANDS`: registro celular (`+CEREG`/`+CGREG`), IP (`+CNACT?`/`+CGPADDR`), hora (`+CCLK?`), abertura TLS (`+CAOPEN: 0,0` / `+CCHOPEN: 0,0`) e publicação dos 62 bytes PJ v3.
+- [ ] Antes de ir para pista/produção: desativar `DUMP_AT_COMMANDS`, definir `SIMULAR_CAN 0` e `SIMULAR_GPS 0`, e reabilitar a validação de `cacert` (no SIM7000G, após atualizar firmware ou migrar para MQTTS nativo).
 
 ---
 
-## 10. Notas para Futura Integração de GPS
+## 10. Arquitetura PJ v3 (Tópico Único CAN + GPS), AWS e Portabilidade GNSS
 
-- **Arquitetura recomendada:** publicar GPS em tópico separado (`<device_id>/telemetria/gps`) para manter intactos o `protocolo-pj`, `decoder_pj.py` (40 bytes fixos) e a rota `can` da `lambda_function.py`, aproveitando a chave `pk = "{device_id}#{tipo}#{date}"` já existente no `storage.py`.
-- **UART e FreeRTOS:** nunca chamar comandos AT de GPS (`AT+CGNSINF`) na task `CAN_RX` (Core 1) nem em uma 3ª task sem mutex; fazer leitura não-bloqueante dentro da própria task `MQTT_TX` (Core 0).
-- **Diferença de antena:** na T-SIM7000G, habilitar a antena ativa com `AT+CGPIO=0,48,1,1` antes de `AT+CGNSPWR=1`; na T-A7670E-FASE, o GNSS já é integrado ao módulo.
+### 10.1 Contrato Binário PJ v3 (`62 bytes`, big-endian)
+Pacote único gerado por `montaPacotePJv3()` em `protocolo-pj.cpp` e decodificado por `decode_packet()` em `lambda_function.py`:
+
+| Offset | Tamanho | Formato BE | Campo | Observações / Escala |
+| :--- | :---: | :---: | :--- | :--- |
+| `0..3` | 4 B | `uint32` (`>I`) | `boot_id` | ID aleatório do boot do ESP32 |
+| `4..7` | 4 B | `uint32` (`>I`) | `sequence` | Contador sequencial de amostras CAN válidas |
+| `8..39` | 32 B | bruto CAN | 4 frames Injepro | Marcador `0x1B00` no offset CAN `12..13` e `0x1EFC` no offset CAN `30..31` |
+| `40..43` | 4 B | `int32` (`>i`) | `lat_e7` | `latitude × 10⁷` (faixa `[-90°, 90°]`, `0` se `fix == 0`) |
+| `44..47` | 4 B | `int32` (`>i`) | `lon_e7` | `longitude × 10⁷` (faixa `[-180°, 180°]`, `0` se `fix == 0`) |
+| `48..51` | 4 B | `int32` (`>i`) | `altitude_dm` | `altitude_m × 10` (resolução `0,1 m`) |
+| `52..53` | 2 B | `uint16` (`>H`) | `vel_x10` | `velocidade_gps_kmh × 10` (resolução `0,1 km/h`) |
+| `54..57` | 4 B | `uint32` (`>I`) | `gps_utc_epoch` | Unix epoch UTC em segundos do satélite |
+| `58` | 1 B | `uint8` (`>B`) | `satelites` | Satélites usados (`usat`, fallback `vsat`) |
+| `59` | 1 B | `uint8` (`>B`) | `fix` | `0` = sem fix; `1` = fix válido |
+| `60..61` | 2 B | `uint16` (`>H`) | `marcador_final_gps` | Fixo **`0x4750`** (`"GP"`), sempre obrigatório mesmo com `fix == 0` |
+
+- **Comportamento sem fix (`fix == 0`):** `montaPacotePJv3()` zera os bytes `40..59`, preserva `0x4750` em `60..61` e envia a CAN normalmente. A Lambda grava `gps_fix: False` e **omite** os campos GPS (`latitude`, `longitude`, `altitude_m`, `velocidade_gps_kmh`, `satelites`, `gps_utc_epoch`, `gps_timestamp_iso`) para evitar plotagem em `(0, 0)` no mapa.
+
+### 10.2 Fluxo FreeRTOS, UART e Cadência
+- **`CAN_RX` (Core 1):** orientada por interrupção no MCP2515 (`GPIO 32`); remonta os 4 frames e sobrescreve `filaTelemetria` (`xQueueOverwrite` de `AmostraCAN`: `sequencia` + `32 B CAN`). Nunca acessa `SerialAT` nem o modem.
+- **`MQTT_TX` (Core 0):** única dona da `SerialAT`. A cada `MQTT_PUBLISH_INTERVAL_MS` (`5000 ms`, configurável), consome a amostra CAN mais recente, chama `lerGPS(gps)`, monta os 62 bytes via `montaPacotePJv3()` e publica via `publicarMQTTBinario()`.
+- **Taxa máxima útil do GNSS:** tanto o SIM7000G quanto o A7670E-FASE atualizam o GNSS interno a **1 Hz (`1000 ms`)**. O `A7670E-FASE` (LTE Cat-1) sustenta `1000 ms` com mais folga de rede do que o `SIM7000G` (Cat-M1/GSM).
+
+### 10.3 Configuração AWS (Tópico Único → Lambda → DynamoDB)
+- **Tópico MQTT único:** `<device_id>/telemetria` (ex.: `LilyGo-A7670E/telemetria`).
+- **AWS IoT Policy:** liberar `iot:Publish` em `arn:aws:iot:<REGIAO>:<CONTA>:topic/<device_id>/telemetria` (ou `.../topic/${iot:Connection.Thing.ThingName}/telemetria`).
+- **AWS IoT Rule (regra única para a Lambda):**
+  ```sql
+  SELECT encode(*, 'base64') AS data, timestamp() AS timestamp_ms, topic() AS topic
+  FROM '+/telemetria'
+  ```
+- **DynamoDB (Single-Table):**
+  - `pk`: `"{device_id}#TELEMETRIA#{YYYY-MM-DD}"`
+  - `sk`: `"{timestamp_ms:013d}#{boot_id:08X}#{sequence:010d}"`
+  - Metadados: `tipo = "TELEMETRIA"`, `protocolo = "PJv3"`, `timestamp_ms`, `timestamp_iso`, `boot_id`, `sequence`, `payload_hex` + todos os campos CAN + `gps_fix` (e demais campos GPS quando `gps_fix == True`).
+  - **Dashboard (gráficos + mapa):** 1 única `Query` por `pk` traz todos os dados alinhados no mesmo registro; para o mapa, basta filtrar `item.gps_fix == true`.
+
+### 10.4 Diferenças de Portabilidade do GNSS (`T-SIM7000G` ↔ `T-A7670E-FASE`)
+A interface `DadosGPS` + `inicializarGPS()` + `lerGPS()` isola o hardware em `mqtt-config.cpp`, de modo que `protocolo-pj`, `tele-pato-firmware.ino` e `lambda_function.py` **não mudam** entre placas:
+
+| Aspecto | T-SIM7000G (atual no repo) | T-A7670E-FASE (ajustes necessários no port) |
+| :--- | :--- | :--- |
+| **Alimentação da antena GPS** | Ativar 3.3 V via `AT+CGPIO=0,48,1,1` antes do GNSS | **Não enviar** `AT+CGPIO=0,48,1,1` (GNSS já integrado/alimentado pelo módulo) |
+| **Driver `TinyGSM2`** | `TinyGsmClientSIM70xx.h` já implementa `enableGPS()` e `getGPS()` | `TinyGsmClientA7672x.h` **não implementa** funções GPS (`// No functions of this type supported`); implementar no driver ou via `sendAT` em `mqtt-config.cpp` |
+| **Comandos AT GNSS** | `AT+CGNSPWR=1` e `AT+CGNSINF` | `AT+CGNSSPWR=1` e `AT+CGNSSINFO` |
+| **Unidade de velocidade** | `km/h` direto no `+CGNSINF` | **Nós (`knots`)** no `+CGNSSINFO` — multiplicar por `1.852f` ao preencher `DadosGPS.velocidade_kmh` |
+| **Sentinelas / Precisão** | `modem.getGPS()` usa `float` 32-bit (~38 cm) e retorna `-9999` para campos vazios (já tratado em `lerGPS()`) | Parsear diretamente `AT+CGNSSINFO` (preferencialmente `strtod` para `latitude`/`longitude`, tratando campos vazios e validando faixa `[-90, 90]`/`[-180, 180]`) |
