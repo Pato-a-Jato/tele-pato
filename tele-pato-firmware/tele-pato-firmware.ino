@@ -1,5 +1,6 @@
 #include <SPI.h>
 #include <mcp_can.h>
+#include <math.h>
 
 #include "tele-can-frame.h"
 #include "protocolo-pj.h"
@@ -22,6 +23,8 @@ volatile uint32_t canAmostrasEnfileiradas = 0;
 volatile uint32_t mqttPacotesRecebidosFila = 0;
 volatile uint32_t mqttPublicacoesOK = 0;
 volatile uint32_t mqttPublicacoesFalha = 0;
+volatile uint32_t mqttGpsPublicacoesOK = 0;
+volatile uint32_t mqttGpsPublicacoesFalha = 0;
 
 volatile uint32_t canUltimoEnfileiramentoMs = 0;
 volatile uint32_t mqttUltimoRecebimentoMs = 0;
@@ -30,7 +33,9 @@ volatile uint32_t mqttUltimaDuracaoLoopMs = 0;
 volatile uint32_t mqttMaiorDuracaoLoopMs = 0;
 
 // 1 = simula amostras PJ v2 sem MCP2515; 0 = leitura real via MCP2515
-#define SIMULAR_CAN 0
+#define SIMULAR_CAN 1
+// 1 = simula trajeto GPS sem sinal de satelite; 0 = leitura real via GNSS do modem
+#define SIMULAR_GPS 0
 
 #define CAN_INT_PIN 32
 const int SPI_CS_PIN = 13;
@@ -69,8 +74,10 @@ volatile uint32_t canFalhasFila = 0;
 // PROTOCOLO PJ V2
 uint32_t bootId = 0;
 uint32_t sequenceNumber = 0;
+uint32_t gpsSequenceNumber = 0;
 
 #define MQTT_PUBLISH_INTERVAL_MS 5000
+#define GPS_PUBLISH_INTERVAL_MS 1500
 
 typedef struct {
   uint8_t dados[PJ_V2_PACKET_SIZE];
@@ -115,6 +122,14 @@ void setup() {
     for (;;) {}
   }
   Serial.println("[MQTT] Cliente configurado; aguardando conexao.");
+
+#if !SIMULAR_GPS
+  if (!inicializarGPS()) {
+    Serial.println("[GPS] Aviso: GNSS indisponivel; seguindo apenas com CAN.");
+  }
+#else
+  Serial.println("[GPS] Modo simulacao ativo (sem GNSS real).");
+#endif
 
   bootId = esp_random();
   if (bootId == 0) {
@@ -353,14 +368,21 @@ void tarefaPublicacaoMQTT(void *pvParameters) {
   PacoteTelemetria pacoteRecebido;
 
   uint8_t pacotePendente[PJ_V2_PACKET_SIZE];
+  uint8_t pacoteGPS[PJ_V2_GPS_PACKET_SIZE];
 
   bool temPacotePendente = false;
   bool primeiraPublicacao = true;
+  bool primeiraPublicacaoGPS = true;
   bool conexaoAnterior = false;
 
   TickType_t ultimaPublicacao = 0;
+  TickType_t ultimaPublicacaoGPS = 0;
 
   const TickType_t intervaloPublicacao = pdMS_TO_TICKS(MQTT_PUBLISH_INTERVAL_MS);
+  const TickType_t intervaloPublicacaoGPS = pdMS_TO_TICKS(GPS_PUBLISH_INTERVAL_MS);
+#if SIMULAR_GPS
+  uint32_t passoGPS = 0;
+#endif
 
   // intervalos entre tentativas de reconexao
   const uint32_t intervalosReconexao[] = {1000, 2000, 5000, 10000, 30000};
@@ -411,6 +433,8 @@ void tarefaPublicacaoMQTT(void *pvParameters) {
         // permite publicar imediatamente
         primeiraPublicacao = true;
         ultimaPublicacao = 0;
+        primeiraPublicacaoGPS = true;
+        ultimaPublicacaoGPS = 0;
 
       } else {
 
@@ -451,6 +475,46 @@ void tarefaPublicacaoMQTT(void *pvParameters) {
           temPacotePendente = false;
         } else {
           mqttPublicacoesFalha++;
+        }
+      }
+    }
+
+    // 6. LE E PUBLICA GPS (somente com fix valido, na mesma task da SerialAT)
+    if (mqttConectado()) {
+      TickType_t agoraGPS = xTaskGetTickCount();
+      bool intervaloGPSConcluido = (TickType_t)(agoraGPS - ultimaPublicacaoGPS) >= intervaloPublicacaoGPS;
+
+      if (primeiraPublicacaoGPS || intervaloGPSConcluido) {
+        ultimaPublicacaoGPS = agoraGPS;
+        primeiraPublicacaoGPS = false;
+
+        DadosGPS gps;
+        bool temFix = false;
+
+#if SIMULAR_GPS
+        // Trajeto circular simulado (~150 m de raio) em Pato Branco para validar mapa.
+        double angulo = (passoGPS % 36) * (2.0 * 3.14159265358979 / 36.0);
+        gps.latitude = -26.1967000 + 0.0013000 * sin(angulo);
+        gps.longitude = -52.6897000 + 0.0015000 * cos(angulo);
+        gps.altitude_m = 760.5f + 2.0f * sinf((float)angulo);
+        gps.velocidade_kmh = 45.0f + (float)((passoGPS % 10) * 4);
+        gps.utc_epoch = 1796490000UL + passoGPS * (GPS_PUBLISH_INTERVAL_MS / 1000UL);
+        gps.satelites = 9;
+        gps.fix = 1;
+        passoGPS++;
+        temFix = true;
+#else
+        temFix = lerGPS(gps);
+#endif
+
+        if (temFix && gps.fix == 1) {
+          gpsSequenceNumber++;
+          montaPacotePJGPS(bootId, gpsSequenceNumber, gps, pacoteGPS);
+          if (publicarMQTTGPS(pacoteGPS, PJ_V2_GPS_PACKET_SIZE)) {
+            mqttGpsPublicacoesOK++;
+          } else {
+            mqttGpsPublicacoesFalha++;
+          }
         }
       }
     }
