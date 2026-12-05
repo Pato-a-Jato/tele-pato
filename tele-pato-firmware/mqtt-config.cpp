@@ -183,6 +183,8 @@ bool inicializarGPS() {
 }
 
 bool lerGPS(DadosGPS &saida) {
+  memset(&saida, 0, sizeof(saida));
+
   if (!modemHardwareInicializado || !gpsInicializado) {
     return false;
   }
@@ -301,10 +303,8 @@ bool conectarMQTT() {
   }
 
   SerialMon.println("Conectado ao AWS IoT Core!");
-  Serial.print("[MQTT] Topico CAN: ");
+  Serial.print("[MQTT] Publicando em: ");
   Serial.println(MQTT_TOPIC_TELEMETRIA_AWS);
-  Serial.print("[MQTT] Topico GPS: ");
-  Serial.println(MQTT_TOPIC_TELEMETRIA_AWS_GPS);
   return true;
 }
 
@@ -312,8 +312,8 @@ bool mqttConectado() {
   return mqtt.connected();
 }
 
-static bool publicarNoTopico(const char *topico, const uint8_t *payload, size_t tamanho) {
-  if (topico == nullptr || payload == nullptr || tamanho == 0 || tamanho > UINT_MAX) {
+bool publicarMQTTBinario(const uint8_t *payload, size_t tamanho) {
+  if (payload == nullptr || tamanho == 0 || tamanho > UINT_MAX) {
     return false;
   }
 
@@ -322,18 +322,10 @@ static bool publicarNoTopico(const char *topico, const uint8_t *payload, size_t 
   }
 
   return mqtt.publish(
-    topico,
+    MQTT_TOPIC_TELEMETRIA_AWS,
     payload,
     static_cast<unsigned int>(tamanho),
     false);
-}
-
-bool publicarMQTTBinario(const uint8_t *payload, size_t tamanho) {
-  return publicarNoTopico(MQTT_TOPIC_TELEMETRIA_AWS, payload, tamanho);
-}
-
-bool publicarMQTTGPS(const uint8_t *payload, size_t tamanho) {
-  return publicarNoTopico(MQTT_TOPIC_TELEMETRIA_AWS_GPS, payload, tamanho);
 }
 
 bool processarMQTT() {

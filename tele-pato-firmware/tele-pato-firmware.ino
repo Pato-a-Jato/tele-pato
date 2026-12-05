@@ -23,8 +23,6 @@ volatile uint32_t canAmostrasEnfileiradas = 0;
 volatile uint32_t mqttPacotesRecebidosFila = 0;
 volatile uint32_t mqttPublicacoesOK = 0;
 volatile uint32_t mqttPublicacoesFalha = 0;
-volatile uint32_t mqttGpsPublicacoesOK = 0;
-volatile uint32_t mqttGpsPublicacoesFalha = 0;
 
 volatile uint32_t canUltimoEnfileiramentoMs = 0;
 volatile uint32_t mqttUltimoRecebimentoMs = 0;
@@ -35,7 +33,7 @@ volatile uint32_t mqttMaiorDuracaoLoopMs = 0;
 // 1 = simula amostras PJ v2 sem MCP2515; 0 = leitura real via MCP2515
 #define SIMULAR_CAN 1
 // 1 = simula trajeto GPS sem sinal de satelite; 0 = leitura real via GNSS do modem
-#define SIMULAR_GPS 0
+#define SIMULAR_GPS 1
 
 #define CAN_INT_PIN 32
 const int SPI_CS_PIN = 13;
@@ -71,17 +69,16 @@ CAN_FSM estadoCAN = BUSCANDO_PACOTE_2;
 volatile uint32_t canMarcadoresP2 = 0;
 volatile uint32_t canFalhasFila = 0;
 
-// PROTOCOLO PJ V2
+// PROTOCOLO PJ V3 (CAN + GPS unificado)
 uint32_t bootId = 0;
 uint32_t sequenceNumber = 0;
-uint32_t gpsSequenceNumber = 0;
 
 #define MQTT_PUBLISH_INTERVAL_MS 5000
-#define GPS_PUBLISH_INTERVAL_MS 1500
 
 typedef struct {
-  uint8_t dados[PJ_V2_PACKET_SIZE];
-} PacoteTelemetria;
+  uint32_t sequencia;
+  uint8_t dadosCAN[PJ_V3_CAN_SIZE];
+} AmostraCAN;
 
 QueueHandle_t filaTelemetria = NULL;
 
@@ -89,7 +86,7 @@ void tarefaAquisicaoCAN(void *pvParameters);
 void tarefaPublicacaoMQTT(void *pvParameters);
 
 void processarFrameCAN(const uint8_t *buf);
-void gerarPacotePJv2();
+void enfileirarAmostraCAN();
 
 void IRAM_ATTR interrupcaoCAN() {
 
@@ -136,7 +133,7 @@ void setup() {
     bootId = 1;
   }
 
-  Serial.printf("PJ v2 - Boot ID: 0x%08lX\n", (unsigned long)bootId);
+  Serial.printf("PJ v3 - Boot ID: 0x%08lX\n", (unsigned long)bootId);
 #if !SIMULAR_CAN
   SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS_PIN);
 
@@ -152,7 +149,7 @@ void setup() {
 #endif
 
   // CRIACAO DA FILA UNITÁRIA DE TELEMETRIA
-  filaTelemetria = xQueueCreate(1, sizeof(PacoteTelemetria));
+  filaTelemetria = xQueueCreate(1, sizeof(AmostraCAN));
 
   if (filaTelemetria == NULL) {
     Serial.println("ERRO: Nao foi possivel criar a fila MQTT!");
@@ -217,7 +214,7 @@ void tarefaAquisicaoCAN(void *pvParameters) {
     telemetria.valorFixo0x1E0xFC = __builtin_bswap16(0x1EFC);
 
     canAmostrasValidas++;
-    gerarPacotePJv2();
+    enfileirarAmostraCAN();
     passo++;
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -343,7 +340,7 @@ void processarFrameCAN(const uint8_t *buf) {
         // valida o marcador final 1E FC
         if (buf[6] == 0x1E && buf[7] == 0xFC) {
           canAmostrasValidas++;
-          gerarPacotePJv2();
+          enfileirarAmostraCAN();
 
         } else {
           canAmostrasRejeitadas++;
@@ -365,21 +362,17 @@ void processarFrameCAN(const uint8_t *buf) {
 // Task MQTT Publish
 void tarefaPublicacaoMQTT(void *pvParameters) {
 
-  PacoteTelemetria pacoteRecebido;
-
-  uint8_t pacotePendente[PJ_V2_PACKET_SIZE];
-  uint8_t pacoteGPS[PJ_V2_GPS_PACKET_SIZE];
+  AmostraCAN amostraRecebida;
+  AmostraCAN amostraPendente;
+  uint8_t pacoteEnvio[PJ_V3_PACKET_SIZE];
 
   bool temPacotePendente = false;
   bool primeiraPublicacao = true;
-  bool primeiraPublicacaoGPS = true;
   bool conexaoAnterior = false;
 
   TickType_t ultimaPublicacao = 0;
-  TickType_t ultimaPublicacaoGPS = 0;
 
   const TickType_t intervaloPublicacao = pdMS_TO_TICKS(MQTT_PUBLISH_INTERVAL_MS);
-  const TickType_t intervaloPublicacaoGPS = pdMS_TO_TICKS(GPS_PUBLISH_INTERVAL_MS);
 #if SIMULAR_GPS
   uint32_t passoGPS = 0;
 #endif
@@ -433,8 +426,6 @@ void tarefaPublicacaoMQTT(void *pvParameters) {
         // permite publicar imediatamente
         primeiraPublicacao = true;
         ultimaPublicacao = 0;
-        primeiraPublicacaoGPS = true;
-        ultimaPublicacaoGPS = 0;
 
       } else {
 
@@ -452,12 +443,12 @@ void tarefaPublicacaoMQTT(void *pvParameters) {
     }
 
     // 4. RECEBE A AMOSTRA MAIS RECENTE DA FILA
-    if (xQueueReceive(filaTelemetria, &pacoteRecebido, 0) == pdPASS) {
-      memcpy(pacotePendente, pacoteRecebido.dados, PJ_V2_PACKET_SIZE);
+    if (xQueueReceive(filaTelemetria, &amostraRecebida, 0) == pdPASS) {
+      amostraPendente = amostraRecebida;
       temPacotePendente = true;
     }
 
-    // 5. PUBLICA SE ESTIVER CONECTADO
+    // 5. MONTA PACOTE UNICO (CAN + GPS) E PUBLICA SE ESTIVER CONECTADO
     if (mqttConectado() && temPacotePendente) {
 
       TickType_t agora = xTaskGetTickCount();
@@ -465,7 +456,26 @@ void tarefaPublicacaoMQTT(void *pvParameters) {
       bool intervaloConcluido = (TickType_t)(agora - ultimaPublicacao) >= intervaloPublicacao;
 
       if (primeiraPublicacao || intervaloConcluido) {
-        bool enviado = publicarMQTTBinario(pacotePendente, PJ_V2_PACKET_SIZE);
+        DadosGPS gps = {};
+
+#if SIMULAR_GPS
+        // Trajeto circular simulado (~150 m de raio) em Pato Branco para validar mapa.
+        double angulo = (passoGPS % 36) * (2.0 * 3.14159265358979 / 36.0);
+        gps.latitude = -26.1967000 + 0.0013000 * sin(angulo);
+        gps.longitude = -52.6897000 + 0.0015000 * cos(angulo);
+        gps.altitude_m = 760.5f + 2.0f * sinf((float)angulo);
+        gps.velocidade_kmh = 45.0f + (float)((passoGPS % 10) * 4);
+        gps.utc_epoch = 1796490000UL + passoGPS * (MQTT_PUBLISH_INTERVAL_MS / 1000UL);
+        gps.satelites = 9;
+        gps.fix = 1;
+        passoGPS++;
+#else
+        // Sem fix, lerGPS mantem gps.fix = 0 e a CAN segue sendo publicada normalmente.
+        lerGPS(gps);
+#endif
+
+        montaPacotePJv3(bootId, amostraPendente.sequencia, amostraPendente.dadosCAN, gps, pacoteEnvio);
+        bool enviado = publicarMQTTBinario(pacoteEnvio, PJ_V3_PACKET_SIZE);
 
         ultimaPublicacao = xTaskGetTickCount();
         primeiraPublicacao = false;
@@ -478,66 +488,24 @@ void tarefaPublicacaoMQTT(void *pvParameters) {
         }
       }
     }
-
-    // 6. LE E PUBLICA GPS (somente com fix valido, na mesma task da SerialAT)
-    if (mqttConectado()) {
-      TickType_t agoraGPS = xTaskGetTickCount();
-      bool intervaloGPSConcluido = (TickType_t)(agoraGPS - ultimaPublicacaoGPS) >= intervaloPublicacaoGPS;
-
-      if (primeiraPublicacaoGPS || intervaloGPSConcluido) {
-        ultimaPublicacaoGPS = agoraGPS;
-        primeiraPublicacaoGPS = false;
-
-        DadosGPS gps;
-        bool temFix = false;
-
-#if SIMULAR_GPS
-        // Trajeto circular simulado (~150 m de raio) em Pato Branco para validar mapa.
-        double angulo = (passoGPS % 36) * (2.0 * 3.14159265358979 / 36.0);
-        gps.latitude = -26.1967000 + 0.0013000 * sin(angulo);
-        gps.longitude = -52.6897000 + 0.0015000 * cos(angulo);
-        gps.altitude_m = 760.5f + 2.0f * sinf((float)angulo);
-        gps.velocidade_kmh = 45.0f + (float)((passoGPS % 10) * 4);
-        gps.utc_epoch = 1796490000UL + passoGPS * (GPS_PUBLISH_INTERVAL_MS / 1000UL);
-        gps.satelites = 9;
-        gps.fix = 1;
-        passoGPS++;
-        temFix = true;
-#else
-        temFix = lerGPS(gps);
-#endif
-
-        if (temFix && gps.fix == 1) {
-          gpsSequenceNumber++;
-          montaPacotePJGPS(bootId, gpsSequenceNumber, gps, pacoteGPS);
-          if (publicarMQTTGPS(pacoteGPS, PJ_V2_GPS_PACKET_SIZE)) {
-            mqttGpsPublicacoesOK++;
-          } else {
-            mqttGpsPublicacoesFalha++;
-          }
-        }
-      }
-    }
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
 
-void gerarPacotePJv2() {
+void enfileirarAmostraCAN() {
   if (filaTelemetria == NULL) {
     canFalhasFila++;
     return;
   }
 
-  // incrementa a sequencia da amostra completa
   sequenceNumber++;
 
-  // monta o pacote PJ v2
-  PacoteTelemetria pacote;
-
-  montaPacotePJ(bootId, sequenceNumber, pTelemetria, pacote.dados);
+  AmostraCAN amostra;
+  amostra.sequencia = sequenceNumber;
+  memcpy(amostra.dadosCAN, pTelemetria, PJ_V3_CAN_SIZE);
 
   // mantem somente a amostra mais recente na fila
-  if (xQueueOverwrite(filaTelemetria, &pacote) == pdPASS) {
+  if (xQueueOverwrite(filaTelemetria, &amostra) == pdPASS) {
     canAmostrasEnfileiradas++;
     canUltimoEnfileiramentoMs = millis();
   } else {

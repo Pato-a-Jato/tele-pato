@@ -26,11 +26,8 @@ bool conectarMQTT();
 // Informa se o cliente MQTT esta conectado.
 bool mqttConectado();
 
-// Publica um payload binario CAN (pacote PJ v2 de 40 bytes).
+// Publica um payload binario de telemetria (pacote PJ v3 de 62 bytes).
 bool publicarMQTTBinario(const uint8_t *payload, size_t tamanho);
-
-// Publica um payload binario GPS (pacote PJ v2 GPS de 30 bytes).
-bool publicarMQTTGPS(const uint8_t *payload, size_t tamanho);
 
 // Deve ser chamada frequentemente pela unica task responsavel pelo MQTT.
 bool processarMQTT();
