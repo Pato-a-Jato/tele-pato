@@ -42,44 +42,58 @@ def load_lambda():
     return lambda_function, fake_table
 
 
-class TestLambdaFunction(unittest.TestCase):
+def build_can_bytes():
+    return struct.pack(
+        ">HHhhhhHHhhHhHHHH",
+        3000, 450, 35, 850, 820, 30, 0x1B00, 500,
+        95, 310, 420, 98, 340, 3, 0, 0x1EFC,
+    )
+
+
+def build_pjv3(boot_id=0x1234ABCD, seq=7, gps_tuple=None):
+    if gps_tuple is None:
+        gps_tuple = (-261967123, -526897456, 7603, 542, 1796492655, 9, 1, 0x4750)
+    return (
+        struct.pack(">II", boot_id, seq)
+        + build_can_bytes()
+        + struct.pack(">iiiHIBBH", *gps_tuple)
+    )
+
+
+class TestLambdaFunctionPJv3(unittest.TestCase):
     def setUp(self):
         self.mod, self.table = load_lambda()
 
-    def test_gps_valid_packet(self):
-        payload = struct.pack(
-            ">IIiiiHIBBH",
-            0x1234ABCD,      # boot_id
-            7,               # sequence
-            -261967123,      # -26.1967123 deg
-            -526897456,      # -52.6897456 deg
-            7603,            # 760.3 m
-            542,             # 54.2 km/h
-            1796492655,      # 2026-12-05T17:44:15+00:00
-            9,               # satelites
-            1,               # fix
-            0x4750,          # marcador "GP"
-        )
+    def test_unified_packet_with_gps_fix(self):
+        payload = build_pjv3()
+        self.assertEqual(len(payload), 62)
+
         event = {
-            "topic": "LilyGo-A7670E/telemetria/gps",
+            "topic": "LilyGo-A7670E/telemetria",
             "timestamp_ms": 1796492656123,
             "data": base64.b64encode(payload).decode(),
         }
 
         res = self.mod.lambda_handler(event, None)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["tipo"], "GPS")
+        self.assertIs(res["gps_fix"], True)
         self.assertEqual(len(self.table.items), 1)
 
         item = self.table.items[0]
-        self.assertEqual(item["pk"], "LilyGo-A7670E#GPS#2026-12-05")
+        self.assertEqual(item["pk"], "LilyGo-A7670E#TELEMETRIA#2026-12-05")
         self.assertEqual(item["sk"], "1796492656123#1234ABCD#0000000007")
+        self.assertEqual(item["tipo"], "TELEMETRIA")
+        self.assertEqual(item["protocolo"], "PJv3")
+        # CAN
+        self.assertEqual(item["rpm"], 3000)
+        self.assertEqual(item["velocidade_kmh"], Decimal("45.0"))
+        # GPS
+        self.assertIs(item["gps_fix"], True)
         self.assertEqual(item["latitude"], Decimal("-26.1967123"))
         self.assertEqual(item["longitude"], Decimal("-52.6897456"))
         self.assertEqual(item["altitude_m"], Decimal("760.3"))
         self.assertEqual(item["velocidade_gps_kmh"], Decimal("54.2"))
         self.assertEqual(item["satelites"], 9)
-        self.assertIs(item["fix"], True)
         self.assertEqual(item["gps_utc_epoch"], 1796492655)
         self.assertEqual(item["gps_timestamp_iso"], "2026-12-05T17:44:15+00:00")
 
@@ -88,42 +102,40 @@ class TestLambdaFunction(unittest.TestCase):
         self.assertTrue(dup["duplicado"])
         self.assertEqual(len(self.table.items), 1)
 
-    def test_gps_rejects_invalid_packets(self):
-        base_args = [0x1, 1, -261967000, -526897000, 7600, 100, 1796492655, 8, 1, 0x4750]
+    def test_unified_packet_without_gps_fix_omits_gps_fields(self):
+        payload = build_pjv3(seq=8, gps_tuple=(0, 0, 0, 0, 0, 0, 0, 0x4750))
+        res = self.mod.lambda_handler({
+            "topic": "LilyGo-A7670E/telemetria",
+            "timestamp_ms": 1796492661000,
+            "data": base64.b64encode(payload).decode(),
+        }, None)
 
+        self.assertTrue(res["ok"])
+        self.assertIs(res["gps_fix"], False)
+        item = self.table.items[0]
+        self.assertEqual(item["rpm"], 3000)
+        self.assertIs(item["gps_fix"], False)
+        for campo in ("latitude", "longitude", "altitude_m", "velocidade_gps_kmh", "satelites", "gps_utc_epoch", "gps_timestamp_iso"):
+            self.assertNotIn(campo, item)
+
+    def test_rejects_invalid_topics_and_packets(self):
         cases = [
-            ("tamanho errado", b"\x00" * 29),
-            ("marcador invalido", struct.pack(">IIiiiHIBBH", *base_args[:-1], 0x1EFC)),
-            ("sem fix", struct.pack(">IIiiiHIBBH", *base_args[:8], 0, 0x4750)),
-            ("lat fora da faixa", struct.pack(">IIiiiHIBBH", 1, 1, 900_000_001, 0, 0, 0, 0, 8, 1, 0x4750)),
-            ("coordenadas zeradas", struct.pack(">IIiiiHIBBH", 1, 1, 0, 0, 0, 0, 0, 8, 1, 0x4750)),
+            ("topico antigo /can", "LilyGo-A7670E/telemetria/can", build_pjv3()),
+            ("tamanho 40 bytes legado", "LilyGo-A7670E/telemetria", build_pjv3()[:40]),
+            ("marcador GPS errado", "LilyGo-A7670E/telemetria", build_pjv3(gps_tuple=(0, 0, 0, 0, 0, 0, 0, 0x1EFC))),
+            ("fix invalido", "LilyGo-A7670E/telemetria", build_pjv3(gps_tuple=(0, 0, 0, 0, 0, 0, 2, 0x4750))),
+            ("lat fora da faixa", "LilyGo-A7670E/telemetria", build_pjv3(gps_tuple=(900_000_001, 0, 0, 0, 0, 8, 1, 0x4750))),
+            ("coords zeradas com fix=1", "LilyGo-A7670E/telemetria", build_pjv3(gps_tuple=(0, 0, 0, 0, 0, 8, 1, 0x4750))),
         ]
-        for nome, payload in cases:
+        for nome, topic, payload in cases:
             with self.subTest(nome):
                 res = self.mod.lambda_handler({
-                    "topic": "LilyGo-A7670E/telemetria/gps",
+                    "topic": topic,
                     "timestamp_ms": 1796492656123,
                     "data": base64.b64encode(payload).decode(),
                 }, None)
                 self.assertFalse(res["ok"])
         self.assertEqual(len(self.table.items), 0)
-
-    def test_can_still_works(self):
-        can_body = struct.pack(
-            ">HHhhhhHHhhHhHHHH",
-            3000, 450, 35, 850, 820, 30, 0x1B00, 500,
-            95, 310, 420, 98, 340, 3, 0, 0x1EFC,
-        )
-        payload = struct.pack(">II", 0xABCD0001, 42) + can_body
-        res = self.mod.lambda_handler({
-            "topic": "LilyGo-A7670E/telemetria/can",
-            "timestamp_ms": 1796492656000,
-            "data": base64.b64encode(payload).decode(),
-        }, None)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["tipo"], "CAN")
-        self.assertEqual(self.table.items[0]["pk"], "LilyGo-A7670E#CAN#2026-12-05")
-        self.assertEqual(self.table.items[0]["rpm"], 3000)
 
 
 if __name__ == "__main__":
