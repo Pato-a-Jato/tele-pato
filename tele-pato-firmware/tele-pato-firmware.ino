@@ -29,6 +29,9 @@ volatile uint32_t mqttUltimoRecebimentoMs = 0;
 volatile uint32_t mqttUltimaDuracaoLoopMs = 0;
 volatile uint32_t mqttMaiorDuracaoLoopMs = 0;
 
+// 1 = simula amostras PJ v2 sem MCP2515; 0 = leitura real via MCP2515
+#define SIMULAR_CAN 0
+
 #define CAN_INT_PIN 32
 const int SPI_CS_PIN = 13;
 const int SPI_SCK = 18;
@@ -75,20 +78,6 @@ typedef struct {
 
 QueueHandle_t filaTelemetria = NULL;
 
-// MODEM CONFIG
-#define SerialAT Serial1
-#define TINY_GSM_DEBUG Serial
-
-//#define MODEM_BAUD 115200
-#define MODEM_BAUD 28800
-#define MODEM_RESET_PIN 5
-#define MODEM_PWKEY 4
-#define MODEM_POWER_ON 12
-#define MODEM_TX 26
-#define MODEM_RX 27
-#define MODEM_RESET_LEVEL HIGH
-#define MODEM_GPS_ENABLE_GPIO -1
-
 void tarefaAquisicaoCAN(void *pvParameters);
 void tarefaPublicacaoMQTT(void *pvParameters);
 
@@ -133,6 +122,7 @@ void setup() {
   }
 
   Serial.printf("PJ v2 - Boot ID: 0x%08lX\n", (unsigned long)bootId);
+#if !SIMULAR_CAN
   SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS_PIN);
 
   while (CAN0.begin(MCP_ANY, CAN_1000KBPS, MCP_8MHZ) != CAN_OK) {
@@ -142,6 +132,9 @@ void setup() {
 
   CAN0.setMode(MCP_NORMAL);
   Serial.println("MCP2515 pronto! Lendo dados da CAN...");
+#else
+  Serial.println("[CAN] Modo simulacao ativo (sem MCP2515).");
+#endif
 
   // CRIACAO DA FILA UNITÁRIA DE TELEMETRIA
   filaTelemetria = xQueueCreate(1, sizeof(PacoteTelemetria));
@@ -160,6 +153,7 @@ void setup() {
     for (;;) {}
   }
 
+#if !SIMULAR_CAN
   // Configura a interrupcao somente depois de criar a tarefa
   pinMode(CAN_INT_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(CAN_INT_PIN), interrupcaoCAN, FALLING);
@@ -168,6 +162,7 @@ void setup() {
   if (digitalRead(CAN_INT_PIN) == LOW) {
     xTaskNotifyGive(tarefaCANHandle);
   }
+#endif
 
   // TASK MQTT PUBLISH - CORE 0
   BaseType_t resMQTT = xTaskCreatePinnedToCore(tarefaPublicacaoMQTT, "MQTT_TX", 8192, NULL, 2, NULL, 0);
@@ -184,6 +179,34 @@ void loop() {
 }
 
 void tarefaAquisicaoCAN(void *pvParameters) {
+#if SIMULAR_CAN
+  Serial.println("[CAN] Task de simulacao iniciada.");
+  uint16_t passo = 0;
+
+  for (;;) {
+    telemetria.rpm              = __builtin_bswap16((uint16_t)(2500 + (passo % 20) * 150));
+    telemetria.velocidade       = __builtin_bswap16((uint16_t)(300 + (passo % 20) * 20));
+    telemetria.pressaoOleo      = (int16_t)__builtin_bswap16((uint16_t)35);
+    telemetria.tempOleo         = (int16_t)__builtin_bswap16((uint16_t)(850 + (passo % 10) * 2));
+    telemetria.tempMotor        = (int16_t)__builtin_bswap16((uint16_t)(820 + (passo % 10) * 5));
+    telemetria.pressaoComb      = (int16_t)__builtin_bswap16((uint16_t)30);
+    telemetria.marcador1B00     = __builtin_bswap16(0x1B00);
+    telemetria.tps              = __builtin_bswap16((uint16_t)(150 + (passo % 20) * 35));
+    telemetria.map              = (int16_t)__builtin_bswap16((uint16_t)95);
+    telemetria.tempAr           = (int16_t)__builtin_bswap16((uint16_t)310);
+    telemetria.tempExaustao     = (int16_t)__builtin_bswap16((uint16_t)(420 + (passo % 20) * 5));
+    telemetria.lambda           = __builtin_bswap16((uint16_t)98);
+    telemetria.tempComb         = (int16_t)__builtin_bswap16((uint16_t)340);
+    telemetria.marcha           = __builtin_bswap16((uint16_t)(1 + (passo % 5)));
+    telemetria.erroECU          = __builtin_bswap16((uint16_t)0);
+    telemetria.valorFixo0x1E0xFC = __builtin_bswap16(0x1EFC);
+
+    canAmostrasValidas++;
+    gerarPacotePJv2();
+    passo++;
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+#else
   Serial.println("[CAN] Task de aquisicao iniciada.");
 
   for (;;) {
@@ -216,6 +239,7 @@ void tarefaAquisicaoCAN(void *pvParameters) {
       processarFrameCAN(buf);
     }
   }
+#endif
 }
 
 void processarFrameCAN(const uint8_t *buf) {
