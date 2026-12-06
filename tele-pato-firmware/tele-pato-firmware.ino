@@ -31,9 +31,9 @@ volatile uint32_t mqttUltimaDuracaoLoopMs = 0;
 volatile uint32_t mqttMaiorDuracaoLoopMs = 0;
 
 // 1 = simula amostras PJ v2 sem MCP2515; 0 = leitura real via MCP2515
-#define SIMULAR_CAN 1
+#define SIMULAR_CAN 0
 // 1 = simula trajeto GPS sem sinal de satelite; 0 = leitura real via GNSS do modem
-#define SIMULAR_GPS 1
+#define SIMULAR_GPS 0
 
 #define CAN_INT_PIN 32
 const int SPI_CS_PIN = 13;
@@ -187,7 +187,18 @@ void setup() {
 }
 
 void loop() {
-  vTaskDelay(pdMS_TO_TICKS(1000));
+  vTaskDelay(pdMS_TO_TICKS(5000));
+  Serial.printf(
+    "[STAT] INT=%lu(pin=%d) RX=%lu OutrosID=%lu DLCInv=%lu Val=%lu Rej=%lu PubOK=%lu PubFalha=%lu\n",
+    (unsigned long)canInterrupcoes,
+    digitalRead(CAN_INT_PIN),
+    (unsigned long)canFramesRecebidos,
+    (unsigned long)canFramesOutrosIDs,
+    (unsigned long)canFramesDLCInvalido,
+    (unsigned long)canAmostrasValidas,
+    (unsigned long)canAmostrasRejeitadas,
+    (unsigned long)mqttPublicacoesOK,
+    (unsigned long)mqttPublicacoesFalha);
 }
 
 void tarefaAquisicaoCAN(void *pvParameters) {
