@@ -1,6 +1,6 @@
 # Guia Técnico de Portabilidade: LilyGo T-A7670E-FASE ↔ LilyGo T-SIM7000G (ESP32)
 
-Referência consolidada a partir dos ports e evoluções nas branches `teste-SIM7000G` e `SIM7000-PJ-V3` do repositório `tele-pato` (ESP32 + TinyGSM2 + PubSubClient + AWS IoT Core + MCP2515 CAN + GNSS + Protocolo PJ v3 unificado em tópico único).
+Referência consolidada a partir dos ports e evoluções nas branches `teste-SIM7000G`, `SIM7000-PJ-V3` e `A7670E-PJ-V3` do repositório `tele-pato` (ESP32 + TinyGSM2 + PubSubClient + AWS IoT Core + MCP2515 CAN + GNSS + Protocolo PJ v3 unificado em tópico único).
 
 ---
 
@@ -14,7 +14,7 @@ Referência consolidada a partir dos ports e evoluções nas branches `teste-SIM
 | **GNSS/GPS Embutido** | Sim (interno no `A7670E-FASE`) | Sim (interno, requer alimentação da antena via AT) |
 | **Macro TinyGSM2** | `TINY_GSM_MODEM_A7672X` | `TINY_GSM_MODEM_SIM7000SSL` |
 | **Driver TinyGSM2** | `TinyGSM2/src/TinyGsmClientA7672x.h` | `TinyGSM2/src/TinyGsmClientSIM7000SSL.h` |
-| **Firmware testado (placa)** | — | `1529B08SIM7000G` (`QCN: MDM9206_TX3.0.SIM7000G_P1.03_20220415`) |
+| **Firmware testado (placa)** | `A011B09A7670M7_F` (`A7670M7_B09V01_250619`) | `1529B08SIM7000G` (`QCN: MDM9206_TX3.0.SIM7000G_P1.03_20220415`) |
 
 ---
 
@@ -63,7 +63,12 @@ Referência consolidada a partir dos ports e evoluções nas branches `teste-SIM
 | **Abertura do Socket TLS** | `+CCHSTART` → `+CCHSSLCFG` → `+CCHOPEN=<mux>,"<host>",8883,2` | `+CACID=<mux>` → `+CAOPEN=<mux>,"<host>",8883` |
 | **Envio de Dados** | `+CCHSEND=<mux>,<len>` → aguarda `+CCHSEND:` | `+CASEND=<mux>,<len>` → aguarda `OK` direto |
 | **Leitura de Dados** | `+CCHRECV=<mux>,<len>` | `+CARECV=<mux>,<len>` |
-| **GNSS / GPS** | `AT+CGNSSPWR=1` / `AT+CGNSSINFO` (1 Hz; **não implementado** no `TinyGsmClientA7672x.h`) | `AT+CGPIO=0,48,1,1` → `+CGNSPWR=1` / `+CGNSINF` via `modem.enableGPS()` e `modem.getGPS()` (1 Hz) |
+| **GNSS / GPS** | `AT+CGNSSPWR=1` (`+CGNSSPWR: READY!` em ~7,3 s) / `AT+CGNSSINFO` via `modem.enableGPS()` e `modem.getGPS()` (1 Hz) | `AT+CGPIO=0,48,1,1` → `+CGNSPWR=1` / `+CGNSINF` via `modem.enableGPS()` e `modem.getGPS()` (1 Hz) |
+
+### Correções Aplicadas no Driver `TinyGsmClientA7672x.h`
+1. **Proteção da Flash em `addCertificate()`:** consulta `AT+CCERTLIST` antes de gravar; se `"<nome>"` já existir no armazenamento interno (`AmazonRootCA1.pem`, `certificate.pem`, `private-key.pem`), pula o upload. Também corrigidas as aspas obrigatórias em `+CCERTDOWN="<nome>",<len>` e `+CCERTDELE="<nome>"`.
+2. **Suporte completo a GNSS (`TinyGsmGPS`):** implementados `enableGPSImpl()` (checa `+CGNSSPWR?` e aguarda `+CGNSSPWR: READY!` por até 30 s), `disableGPSImpl()`, `getGPSrawImpl()` e `getGPSImpl()` sobre `AT+CGNSSINFO` (compatível com 3 ou 4 colunas de satélites e coordenadas em `dd.dddddd` ou `ddmm.mmmmmm`).
+3. **Evitar `AT+CGNSSTST=1` em operação normal:** no firmware `A011B09A7670M7_F`, ativar o streaming NMEA bruto antes da estabilização bloqueia respostas subsequentes de `AT+CGNSSINFO`; usar apenas `AT+CGNSSPWR=1` + `AT+CGNSSINFO`.
 
 ### Correções Aplicadas no Driver `TinyGsmClientSIM7000SSL.h`
 1. **Suporte a mTLS X.509:** adicionados `addCertificate`, `deleteCertificate` e `setClientCredentials` em `GsmClientSecureSIM7000SSL`, além da conversão automática (`+CSSLCFG="convert"`) uma vez por ciclo de `init()`.
@@ -99,10 +104,11 @@ Referência consolidada a partir dos ports e evoluções nas branches `teste-SIM
 
 ## 7. Arquivos Alterados e Sincronização na Arduino IDE
 
-Arquivos modificados/mantidos nas branches `teste-SIM7000G` e `SIM7000-PJ-V3` (`tele-pato`):
+Arquivos modificados/mantidos nas branches `SIM7000-PJ-V3` e `A7670E-PJ-V3` (`tele-pato`):
+- `TinyGSM2/src/TinyGsmClientA7672x.h` — GNSS (`+CGNSSPWR`/`+CGNSSINFO`), checagem `+CCERTLIST` e correção de aspas no `+CCERTDOWN`/`+CCERTDELE`.
 - `TinyGSM2/src/TinyGsmClientSIM7000SSL.h` — mTLS, FS de certificados, correções de `+CNCFG` e `+CASEND`.
 - `tele-pato-firmware/protocolo-pj.h` e `protocolo-pj.cpp` — struct `DadosGPS` e `montaPacotePJv3()` (pacote unificado de **62 bytes** big-endian: 8 B header + 32 B CAN + 22 B GPS).
-- `tele-pato-firmware/mqtt-config.h` e `mqtt-config.cpp` — macro `TINY_GSM_MODEM_SIM7000SSL`, pinagem/boot do SIM7000G, provisionamento dos PEMs de `secrets.h`, `inicializarGPS()`, `lerGPS()`, `publicarMQTTBinario()` em tópico único (`MQTT_TOPIC_TELEMETRIA_AWS`) e toggle `// #define DUMP_AT_COMMANDS`.
+- `tele-pato-firmware/mqtt-config.h` e `mqtt-config.cpp` — configuração específica de cada placa (`TINY_GSM_MODEM_A7672X` na `A7670E-PJ-V3` / `TINY_GSM_MODEM_SIM7000SSL` na `SIM7000-PJ-V3`), `inicializarGPS()`, `lerGPS()`, `publicarMQTTBinario()` em tópico único (`MQTT_TOPIC_TELEMETRIA_AWS`) e toggle `// #define DUMP_AT_COMMANDS`.
 - `tele-pato-firmware/tele-pato-firmware.ino` — fila unitária `AmostraCAN` (`sequencia` + 32 B CAN), montagem do pacote PJ v3 (CAN + GPS) na task `MQTT_TX` (Core 0) a cada `5000 ms`, e flags `#define SIMULAR_CAN` e `#define SIMULAR_GPS`.
 - `tele-pato-firmware/secrets_example.h` — modelo atualizado para tópico único (`"NOME_DA_THING/telemetria"`).
 - `lambda_function.py` e `test_lambda_function.py` — decodificador PJ v3 unificado (`62 bytes`), roteamento do tópico único `<device_id>/telemetria`, gravação unificada no DynamoDB (`pk = "{device_id}#TELEMETRIA#{date}"`) e testes unitários.
@@ -177,10 +183,10 @@ Pacote único gerado por `montaPacotePJv3()` em `protocolo-pj.cpp` e decodificad
 ### 10.4 Diferenças de Portabilidade do GNSS (`T-SIM7000G` ↔ `T-A7670E-FASE`)
 A interface `DadosGPS` + `inicializarGPS()` + `lerGPS()` isola o hardware em `mqtt-config.cpp`, de modo que `protocolo-pj`, `tele-pato-firmware.ino` e `lambda_function.py` **não mudam** entre placas:
 
-| Aspecto | T-SIM7000G (atual no repo) | T-A7670E-FASE (ajustes necessários no port) |
+| Aspecto | T-SIM7000G (`SIM7000-PJ-V3`) | T-A7670E-FASE (`A7670E-PJ-V3`) |
 | :--- | :--- | :--- |
-| **Alimentação da antena GPS** | Ativar 3.3 V via `AT+CGPIO=0,48,1,1` antes do GNSS | **Não enviar** `AT+CGPIO=0,48,1,1` (GNSS já integrado/alimentado pelo módulo) |
-| **Driver `TinyGSM2`** | `TinyGsmClientSIM70xx.h` já implementa `enableGPS()` e `getGPS()` | `TinyGsmClientA7672x.h` **não implementa** funções GPS (`// No functions of this type supported`); implementar no driver ou via `sendAT` em `mqtt-config.cpp` |
+| **Alimentação da antena GPS** | Ativar 3.3 V via `AT+CGPIO=0,48,1,1` antes do GNSS | `+CVAUXS: 1` já vem ativo por padrão; **não enviar** `AT+CGPIO=0,48,1,1` |
+| **Driver `TinyGSM2`** | `TinyGsmClientSIM70xx.h` (`enableGPS()` / `getGPS()`) | `TinyGsmClientA7672x.h` (`enableGPS()` aguarda `+CGNSSPWR: READY!` ~7,3 s; `getGPS()` parseia `+CGNSSINFO`) |
 | **Comandos AT GNSS** | `AT+CGNSPWR=1` e `AT+CGNSINF` | `AT+CGNSSPWR=1` e `AT+CGNSSINFO` |
-| **Unidade de velocidade** | `km/h` direto no `+CGNSINF` | **Nós (`knots`)** no `+CGNSSINFO` — multiplicar por `1.852f` ao preencher `DadosGPS.velocidade_kmh` |
-| **Sentinelas / Precisão** | `modem.getGPS()` usa `float` 32-bit (~38 cm) e retorna `-9999` para campos vazios (já tratado em `lerGPS()`) | Parsear diretamente `AT+CGNSSINFO` (preferencialmente `strtod` para `latitude`/`longitude`, tratando campos vazios e validando faixa `[-90, 90]`/`[-180, 180]`) |
+| **Unidade de velocidade** | `km/h` direto no `+CGNSINF` | **Nós (`knots`)** no `+CGNSSINFO` — `lerGPS()` multiplica por `1.852f` |
+| **Formato das coordenadas** | Graus decimais (`dd.dddddd`) com sinal | Suporta automaticamente `dd.dddddd` e `ddmm.mmmmmm` + indicador `N/S`/`E/W` e 3 ou 4 colunas de satélites |
