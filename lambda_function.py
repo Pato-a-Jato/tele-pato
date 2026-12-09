@@ -26,15 +26,17 @@ logger.setLevel(logging.INFO)
 
 
 # ==========================================================
-# PROTOCOLO PJ V2
+# PROTOCOLO PJ V3 (CAN + GPS UNIFICADO)
 # ==========================================================
 
 PJ_HEADER_SIZE = 8
 PJ_CAN_SIZE = 32
-PJ_PACKET_SIZE = PJ_HEADER_SIZE + PJ_CAN_SIZE
+PJ_GPS_SIZE = 22
+PJ_PACKET_SIZE = PJ_HEADER_SIZE + PJ_CAN_SIZE + PJ_GPS_SIZE
 
 PJ_SYNC_MARKER = 0x1B00
 PJ_FINAL_MARKER = 0x1EFC
+PJ_GPS_FINAL_MARKER = 0x4750
 
 
 # ==========================================================
@@ -130,7 +132,62 @@ def decode_can_data(can_data):
 
 
 # ==========================================================
-# DECODIFICACAO DO PACOTE PJ V2 COMPLETO
+# DECODIFICACAO DOS 22 BYTES GPS
+# ==========================================================
+
+def decode_gps_data(gps_data):
+
+    if len(gps_data) != PJ_GPS_SIZE:
+        raise ValueError("Tamanho GPS invalido")
+
+    (
+        lat_e7,
+        lon_e7,
+        altitude_dm,
+        vel_x10,
+        gps_utc_epoch,
+        satelites,
+        fix,
+        marcador_final
+    ) = struct.unpack(">iiiHIBBH", gps_data)
+
+    if marcador_final != PJ_GPS_FINAL_MARKER:
+        raise ValueError("Marcador final GPS invalido")
+
+    if fix not in (0, 1):
+        raise ValueError("Status de fix GPS invalido")
+
+    if fix == 0:
+        return {"gps_fix": False}
+
+    if (
+        not (-900_000_000 <= lat_e7 <= 900_000_000)
+        or not (-1_800_000_000 <= lon_e7 <= 1_800_000_000)
+    ):
+        raise ValueError("Coordenadas GPS fora do intervalo")
+
+    if lat_e7 == 0 and lon_e7 == 0:
+        raise ValueError("Coordenadas GPS zeradas")
+
+    gps = {
+        "gps_fix": True,
+        "latitude": Decimal(lat_e7) / Decimal(10_000_000),
+        "longitude": Decimal(lon_e7) / Decimal(10_000_000),
+        "altitude_m": Decimal(altitude_dm) / Decimal(10),
+        "velocidade_gps_kmh": Decimal(vel_x10) / Decimal(10),
+        "satelites": satelites,
+        "gps_utc_epoch": gps_utc_epoch,
+    }
+
+    if gps_utc_epoch > 0:
+        gps_dt = datetime.fromtimestamp(gps_utc_epoch, tz=timezone.utc)
+        gps["gps_timestamp_iso"] = gps_dt.isoformat(timespec="seconds")
+
+    return gps
+
+
+# ==========================================================
+# DECODIFICACAO DO PACOTE PJ V3 COMPLETO
 # ==========================================================
 
 def decode_packet(payload):
@@ -146,12 +203,15 @@ def decode_packet(payload):
         ">II", payload, 0
     )
 
-    can_data = payload[PJ_HEADER_SIZE:]
+    can_end = PJ_HEADER_SIZE + PJ_CAN_SIZE
+    can_data = payload[PJ_HEADER_SIZE:can_end]
+    gps_data = payload[can_end:]
 
     return {
         "boot_id": boot_id,
         "sequence": sequence,
-        "can": decode_can_data(can_data)
+        "can": decode_can_data(can_data),
+        "gps": decode_gps_data(gps_data)
     }
 
 
@@ -167,15 +227,14 @@ def lambda_handler(event, context):
 
         timestamp_ms = int(event["timestamp_ms"])
 
-        # Identifica o dispositivo pelo topico MQTT.
+        # Identifica o dispositivo pelo topico MQTT (<device_id>/telemetria).
 
         partes = topic.split("/")
 
         if (
-            len(partes) != 3
+            len(partes) != 2
             or not partes[0]
             or partes[1] != "telemetria"
-            or partes[2] != "can"
         ):
             raise ValueError("Topico invalido")
 
@@ -188,7 +247,7 @@ def lambda_handler(event, context):
             validate=True
         )
 
-        # Decodifica o protocolo PJ v2.
+        # Decodifica o protocolo PJ v3 unificado (CAN + GPS).
 
         packet = decode_packet(payload)
 
@@ -210,7 +269,7 @@ def lambda_handler(event, context):
 
         # Monta as chaves do DynamoDB.
 
-        pk = f"{device_id}#CAN#{date}"
+        pk = f"{device_id}#TELEMETRIA#{date}"
 
         sk = (
             f"{timestamp_ms:013d}"
@@ -218,7 +277,7 @@ def lambda_handler(event, context):
             f"#{sequence:010d}"
         )
 
-        # Monta o registro de telemetria.
+        # Monta o registro unificado de telemetria.
 
         item = {
 
@@ -226,8 +285,8 @@ def lambda_handler(event, context):
             "sk": sk,
 
             "device_id": device_id,
-            "tipo": "CAN",
-            "protocolo": "PJv2",
+            "tipo": "TELEMETRIA",
+            "protocolo": "PJv3",
 
             "timestamp_ms": timestamp_ms,
             "timestamp_iso": timestamp_iso,
@@ -237,7 +296,8 @@ def lambda_handler(event, context):
 
             "payload_hex": payload.hex().upper(),
 
-            **packet["can"]
+            **packet["can"],
+            **packet["gps"]
         }
 
     except (
@@ -289,6 +349,7 @@ def lambda_handler(event, context):
         "ok": True,
         "device_id": device_id,
         "boot_id": boot_id,
-        "sequence": sequence
+        "sequence": sequence,
+        "gps_fix": item["gps_fix"]
     }
 

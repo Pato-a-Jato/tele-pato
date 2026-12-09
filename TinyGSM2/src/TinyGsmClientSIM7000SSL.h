@@ -120,8 +120,31 @@ class TinyGsmSim7000SSL
                                        uint8_t            mux = 0)
         : GsmClientSim7000SSL(modem, mux) {}
 
+    bool addCertificate(const char* certificateName, const char* cert,
+                        const uint16_t len) {
+      return at->addCertificate(certificateName, cert, len);
+    }
+
     bool setCertificate(const String& certificateName) {
+      if (!at || mux >= TINY_GSM_MUX_COUNT) return false;
+      at->certsConverted[mux] = false;
       return at->setCertificate(certificateName, mux);
+    }
+
+    bool setClientCredentials(const char* clientCertName,
+                              const char* clientKeyName) {
+      if (!at || !clientCertName || !clientKeyName ||
+          clientCertName[0] == '\0' || clientKeyName[0] == '\0') {
+        return false;
+      }
+      at->clientCertNames[mux] = clientCertName;
+      at->clientKeyNames[mux]  = clientKeyName;
+      at->certsConverted[mux]  = false;
+      return true;
+    }
+
+    bool deleteCertificate(const char* certificateName) {
+      return at->deleteCertificate(certificateName);
     }
 
     virtual int connect(const char* host, uint16_t port,
@@ -145,6 +168,7 @@ class TinyGsmSim7000SSL
   explicit TinyGsmSim7000SSL(Stream& stream)
       : TinyGsmSim70xx<TinyGsmSim7000SSL>(stream) {
     memset(sockets, 0, sizeof(sockets));
+    memset(certsConverted, 0, sizeof(certsConverted));
   }
 
   /*
@@ -154,6 +178,11 @@ class TinyGsmSim7000SSL
   bool initImpl(const char* pin = nullptr) {
     DBG(GF("### TinyGSM Version:"), TINYGSM_VERSION);
     DBG(GF("### TinyGSM Compiled Module:  TinyGsmClientSIM7000SSL"));
+
+    memset(certsConverted, 0, sizeof(certsConverted));
+
+    sendAT(GF("V1"));
+    waitResponse();
 
     if (!testAT()) { return false; }
 
@@ -227,7 +256,51 @@ class TinyGsmSim7000SSL
   /*
    * Secure socket layer (SSL) functions
    */
-  // Follows functions as inherited from TinyGsmSSL.tpp
+ protected:
+  // shortcut: skips flash rewrite when file size matches; call deleteCertificate() if rotating to same-size PEM
+  bool addCertificateImpl(const char* certificateName, const char* cert,
+                          const uint16_t len) {
+    if (!certificateName || !cert || len == 0) { return false; }
+    sendAT(GF("+CFSINIT"));
+    if (waitResponse(5000L) != 1) { return false; }
+
+    sendAT(GF("+CFSGFIS=3,\""), certificateName, '"');
+    if (waitResponse(5000L, GF("+CFSGFIS:")) == 1) {
+      long existingLen = stream.readStringUntil('\n').toInt();
+      waitResponse();
+      if (existingLen == (long)len) {
+        sendAT(GF("+CFSTERM"));
+        waitResponse(5000L);
+        return true;
+      }
+    }
+
+    sendAT(GF("+CFSWFILE=3,\""), certificateName, GF("\",0,"), len,
+           GF(",10000"));
+    if (waitResponse(10000L, GF("DOWNLOAD")) != 1) {
+      sendAT(GF("+CFSTERM"));
+      waitResponse(5000L);
+      return false;
+    }
+    stream.write(reinterpret_cast<const uint8_t*>(cert), len);
+    stream.flush();
+    bool ok = (waitResponse(10000L) == 1);
+
+    sendAT(GF("+CFSTERM"));
+    waitResponse(5000L);
+    return ok;
+  }
+
+  bool deleteCertificateImpl(const char* certificateName) {
+    if (!certificateName) { return false; }
+    sendAT(GF("+CFSINIT"));
+    if (waitResponse(5000L) != 1) { return false; }
+    sendAT(GF("+CFSDFILE=3,\""), certificateName, '"');
+    bool ok = (waitResponse(5000L) == 1);
+    sendAT(GF("+CFSTERM"));
+    waitResponse(5000L);
+    return ok;
+  }
 
   /*
    * WiFi functions
@@ -265,7 +338,8 @@ class TinyGsmSim7000SSL
     //                 2: CHAP
     //                 3: PAP or CHAP
     if (pwd && strlen(pwd) > 0 && user && strlen(user) > 0) {
-      sendAT(GF("+CNCFG=1,\""), apn, "\",\"", "\",\"", user, pwd, "\",3");
+      sendAT(GF("+CNCFG=1,\""), apn, GF("\",\""), user, GF("\",\""), pwd,
+             GF("\",3"));
       waitResponse();
     } else if (user && strlen(user) > 0) {
       // Set the user name only
@@ -287,7 +361,11 @@ class TinyGsmSim7000SSL
     bool res    = false;
     int  ntries = 0;
     while (!res && ntries < 5) {
-      sendAT(GF("+CNACT=1,\""), apn, GF("\""));
+      if (user && strlen(user) > 0) {
+        sendAT(GF("+CNACT=1"));
+      } else {
+        sendAT(GF("+CNACT=1,\""), apn, GF("\""));
+      }
       res = waitResponse(60000L, GF(AT_NL "+APP PDP: ACTIVE"),
                          GF(AT_NL "+APP PDP: DEACTIVE")) == 1;
       waitResponse();
@@ -302,6 +380,7 @@ class TinyGsmSim7000SSL
     // CNACT will close *all* open application connections
     sendAT(GF("+CNACT=0"));
     if (waitResponse(60000L) != 1) { return false; }
+    waitResponse(5000L, GF(AT_NL "+APP PDP: DEACTIVE"));
 
     sendAT(GF("+CGATT=0"));  // Deactivate the bearer context
     if (waitResponse(60000L) != 1) { return false; }
@@ -378,50 +457,50 @@ class TinyGsmSim7000SSL
 
 
     if (ssl) {
+      if (!certsConverted[mux]) {
+        if (certificates[mux] != "") {
+          sendAT(GF("+CSSLCFG=\"convert\",2,\""), certificates[mux].c_str(),
+                 '"');
+          if (waitResponse(5000L) != 1) return false;
+        }
+        if (clientCertNames[mux] != "" && clientKeyNames[mux] != "") {
+          sendAT(GF("+CSSLCFG=\"convert\",1,\""),
+                 clientCertNames[mux].c_str(), GF("\",\""),
+                 clientKeyNames[mux].c_str(), '"');
+          if (waitResponse(5000L) != 1) return false;
+        }
+        certsConverted[mux] = true;
+      }
+
       // set the ssl version
       // AT+CSSLCFG="SSLVERSION",<ctxindex>,<sslversion>
-      // <ctxindex> PDP context identifier - for reasons not understood by me,
-      //            use PDP context identifier of 0 for what we defined as 1 in
-      //            the gprsConnect function
-      // <sslversion> 0: QAPI_NET_SSL_PROTOCOL_UNKNOWN
-      //              1: QAPI_NET_SSL_PROTOCOL_TLS_1_0
-      //              2: QAPI_NET_SSL_PROTOCOL_TLS_1_1
-      //              3: QAPI_NET_SSL_PROTOCOL_TLS_1_2
-      //              4: QAPI_NET_SSL_PROTOCOL_DTLS_1_0
-      //              5: QAPI_NET_SSL_PROTOCOL_DTLS_1_2
-      // NOTE:  despite docs using caps, "sslversion" must be in lower case
       sendAT(GF("+CSSLCFG=\"sslversion\",0,3"));  // TLS 1.2
       if (waitResponse(5000L) != 1) return false;
     }
 
     // enable or disable ssl
     // AT+CASSLCFG=<cid>,"SSL",<sslFlag>
-    // <cid> Application connection ID (set with AT+CACID above)
-    // <sslFlag> 0: Not support SSL
-    //           1: Support SSL
     sendAT(GF("+CASSLCFG="), mux, ',', GF("ssl,"), ssl);
     waitResponse();
 
     if (ssl) {
-      // set the PDP context to apply SSL to
-      // AT+CSSLCFG="CTXINDEX",<ctxindex>
-      // <ctxindex> PDP context identifier - for reasons not understood by me,
-      //            use PDP context identifier of 0 for what we defined as 1 in
-      //            the gprsConnect function
-      // NOTE:  despite docs using "CRINDEX" in all caps, the module only
-      // accepts the command "ctxindex" and it must be in lower case
+      sendAT(GF("+CASSLCFG="), mux, GF(",crindex,0"));
+      waitResponse();
+
       sendAT(GF("+CSSLCFG=\"ctxindex\",0"));
       if (waitResponse(5000L, GF("+CSSLCFG:")) != 1) return false;
       streamSkipUntil('\n');  // read out the certificate information
       waitResponse();
 
       if (certificates[mux] != "") {
-        // apply the correct certificate to the connection
-        // AT+CASSLCFG=<cid>,"CACERT",<caname>
-        // <cid> Application connection ID (set with AT+CACID above)
-        // <certname> certificate name
-        sendAT(GF("+CASSLCFG="), mux, ",CACERT,\"", certificates[mux].c_str(),
-               "\"");
+        sendAT(GF("+CASSLCFG="), mux, GF(",\"cacert\",\""),
+               certificates[mux].c_str(), '"');
+        if (waitResponse(5000L) != 1) return false;
+      }
+
+      if (clientCertNames[mux] != "" && clientKeyNames[mux] != "") {
+        sendAT(GF("+CASSLCFG="), mux, GF(",\"clientcert\",\""),
+               clientCertNames[mux].c_str(), '"');
         if (waitResponse(5000L) != 1) return false;
       }
 
@@ -431,11 +510,6 @@ class TinyGsmSim7000SSL
       waitResponse();
 
       // set the SSL SNI (server name indication)
-      // AT+CSSLCFG="SNI",<ctxindex>,<servername>
-      // <ctxindex> PDP context identifier - for reasons not understood by me,
-      //            use PDP context identifier of 0 for what we defined as 1 in
-      //            the gprsConnect function
-      // NOTE:  despite docs using caps, "sni" must be in lower case
       sendAT(GF("+CSSLCFG=\"sni\",0,"), GF("\""), host, GF("\""));
       waitResponse();
     }
@@ -469,6 +543,7 @@ class TinyGsmSim7000SSL
     // make sure the connection really opened
     int8_t res = streamGetIntBefore('\n');
     waitResponse();
+    if (res != 0) { DBG("### CAOPEN error:", res); }
 
     return 0 == res;
   }
@@ -481,12 +556,9 @@ class TinyGsmSim7000SSL
     stream.write(reinterpret_cast<const uint8_t*>(buff), len);
     stream.flush();
 
-    // after posting data, module responds with:
-    //+CASEND: <cid>,<result>,<sendlen>
-    if (waitResponse(GF(AT_NL "+CASEND:")) != 1) { return 0; }
-    streamSkipUntil(',');                            // Skip mux
-    if (streamGetIntBefore(',') != 0) { return 0; }  // If result != success
-    return streamGetIntBefore('\n');
+    // LilyGO SIM7000G firmware replies with OK directly; older builds also emit +CASEND:
+    if (waitResponse(15000L) != 1) { return 0; }
+    return len;
   }
 
   size_t modemRead(size_t size, uint8_t mux) {
@@ -663,6 +735,10 @@ class TinyGsmSim7000SSL
       }
       data = "";
       return true;
+    } else if (data.endsWith(GF("+CASEND:"))) {
+      streamSkipUntil('\n');
+      data = "";
+      return true;
     } else if (data.endsWith(GF("*PSNWID:"))) {
       streamSkipUntil('\n');  // Refresh network name by network
       data = "";
@@ -694,6 +770,9 @@ class TinyGsmSim7000SSL
 
  protected:
   GsmClientSim7000SSL* sockets[TINY_GSM_MUX_COUNT];
+  String               clientCertNames[TINY_GSM_MUX_COUNT];
+  String               clientKeyNames[TINY_GSM_MUX_COUNT];
+  bool                 certsConverted[TINY_GSM_MUX_COUNT];
 };
 
 #endif  // SRC_TINYGSMCLIENTSIM7000SSL_H_

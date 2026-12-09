@@ -36,10 +36,15 @@
 #endif
 #define MODEM_MODEL "A7672x"
 
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include "TinyGsmModem.tpp"
 #include "TinyGsmTCP.tpp"
 #include "TinyGsmSSL.tpp"
 #include "TinyGsmGPRS.tpp"
+#include "TinyGsmGPS.tpp"
 #include "TinyGsmCalling.tpp"
 #include "TinyGsmSMS.tpp"
 #include "TinyGsmGSMLocation.tpp"
@@ -61,6 +66,7 @@ class TinyGsmA7672X : public TinyGsmModem<TinyGsmA7672X>,
                       public TinyGsmGPRS<TinyGsmA7672X>,
                       public TinyGsmTCP<TinyGsmA7672X, TINY_GSM_MUX_COUNT>,
                       public TinyGsmSSL<TinyGsmA7672X, TINY_GSM_MUX_COUNT>,
+                      public TinyGsmGPS<TinyGsmA7672X>,
                       public TinyGsmCalling<TinyGsmA7672X>,
                       public TinyGsmSMS<TinyGsmA7672X>,
                       public TinyGsmGSMLocation<TinyGsmA7672X>,
@@ -72,6 +78,7 @@ class TinyGsmA7672X : public TinyGsmModem<TinyGsmA7672X>,
   friend class TinyGsmGPRS<TinyGsmA7672X>;
   friend class TinyGsmTCP<TinyGsmA7672X, TINY_GSM_MUX_COUNT>;
   friend class TinyGsmSSL<TinyGsmA7672X, TINY_GSM_MUX_COUNT>;
+  friend class TinyGsmGPS<TinyGsmA7672X>;
   friend class TinyGsmCalling<TinyGsmA7672X>;
   friend class TinyGsmSMS<TinyGsmA7672X>;
   friend class TinyGsmGSMLocation<TinyGsmA7672X>;
@@ -354,18 +361,31 @@ class TinyGsmA7672X : public TinyGsmModem<TinyGsmA7672X>,
   // len of certificate like - sizeof(ca_cert)
   bool addCertificate(const char* certificateName, const char* cert,
                       const uint16_t len) {
+    if (!certificateName || !certificateName[0] || !cert || len == 0) {
+      return false;
+    }
     TINY_GSM_LOCK(*this);
-    sendAT(GF("+CCERTDOWN="), certificateName, GF(","), len);
-    if (waitResponse(GF(">")) != 1) { return false; }
-    stream.write(cert, len);
+
+    // shortcut: pula regravacao se o nome ja consta em +CCERTLIST (protege a flash); chamar deleteCertificate() antes se rotacionar um PEM mantendo o mesmo nome
+    String list;
+    sendAT(GF("+CCERTLIST"));
+    if (waitResponse(5000L, list) == 1) {
+      String quoted = String("\"") + certificateName + "\"";
+      if (list.indexOf(quoted) >= 0) { return true; }
+    }
+
+    sendAT(GF("+CCERTDOWN=\""), certificateName, GF("\","), len);
+    if (waitResponse(5000L, GF(">")) != 1) { return false; }
+    stream.write(reinterpret_cast<const uint8_t*>(cert), len);
     stream.flush();
-    return waitResponse() == 1;
+    return waitResponse(10000L) == 1;
   }
 
-  bool deleteCertificate(const char* certificateName) {  // todo test
+  bool deleteCertificate(const char* certificateName) {
+    if (!certificateName || !certificateName[0]) { return false; }
     TINY_GSM_LOCK(*this);
-    sendAT(GF("+CCERTDELE="), certificateName);
-    return waitResponse() == 1;
+    sendAT(GF("+CCERTDELE=\""), certificateName, GF("\""));
+    return waitResponse(5000L) == 1;
   }
 
   /*
@@ -503,7 +523,137 @@ class TinyGsmA7672X : public TinyGsmModem<TinyGsmA7672X>,
   /*
    * GPS/GNSS/GLONASS location functions
    */
-  // No functions of this type supported
+ protected:
+  static double parseA76xxCoord(const char* s, char hemi) {
+    if (!s || !s[0]) { return 0.0; }
+    while (*s == ' ') { s++; }
+    double val = strtod(s, nullptr);
+    const char* dot = strchr(s, '.');
+    size_t intDigits = dot ? static_cast<size_t>(dot - s) : strlen(s);
+    // NMEA ddmm.mmmm possui >=4 digitos antes do ponto; graus decimais possuem 1..3.
+    if (intDigits >= 4) {
+      double deg = floor(val / 100.0);
+      val = deg + (val - deg * 100.0) / 60.0;
+    }
+    if (hemi == 'S' || hemi == 'W') { val = -val; }
+    return val;
+  }
+
+  bool enableGPSImpl() {
+    sendAT(GF("+CGNSSPWR?"));
+    if (waitResponse(2000L, GF("+CGNSSPWR:")) == 1) {
+      int16_t pwr = streamGetIntBefore(',');
+      streamSkipUntil('\n');
+      waitResponse();
+      if (pwr == 1) { return true; }
+    }
+    sendAT(GF("+CGNSSPWR=1"));
+    // No A7670E-FASE (A011B09A7670M7_F), OK sai na hora e +CGNSSPWR: READY! chega ~7.3 s depois.
+    return waitResponse(30000L, GF("+CGNSSPWR: READY!")) == 1;
+  }
+
+  bool disableGPSImpl() {
+    sendAT(GF("+CGNSSPWR=0"));
+    return waitResponse(5000L) == 1;
+  }
+
+  String getGPSrawImpl() {
+    sendAT(GF("+CGNSSINFO"));
+    if (waitResponse(5000L, GF(AT_NL "+CGNSSINFO:")) != 1) { return ""; }
+    String res = stream.readStringUntil('\n');
+    waitResponse();
+    res.trim();
+    return res;
+  }
+
+  bool getGPSImpl(float* lat, float* lon, float* speed = 0, float* alt = 0,
+                  int* vsat = 0, int* usat = 0, float* accuracy = 0,
+                  int* year = 0, int* month = 0, int* day = 0, int* hour = 0,
+                  int* minute = 0, int* second = 0) {
+    String raw = getGPSrawImpl();
+    if (raw.length() == 0) { return false; }
+
+    char buf[160];
+    strncpy(buf, raw.c_str(), sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    const char* tok[20];
+    int n = 0;
+    char* p = buf;
+    while (n < 20) {
+      tok[n++] = p;
+      char* comma = strchr(p, ',');
+      if (!comma) { break; }
+      *comma = '\0';
+      p = comma + 1;
+    }
+
+    if (n < 12) { return false; }
+    int fixMode = atoi(tok[0]);
+    if (fixMode != 2 && fixMode != 3) { return false; }
+
+    // Suporta tanto 3 quanto 4 colunas de satelites antes da latitude localizando N/S.
+    int nsIdx = -1;
+    for (int i = 2; i < n - 5; i++) {
+      if ((tok[i][0] == 'N' || tok[i][0] == 'S') && tok[i][1] == '\0') {
+        nsIdx = i;
+        break;
+      }
+    }
+    int ewIdx = nsIdx + 2;
+    if (nsIdx < 2 || ewIdx >= n - 4) { return false; }
+    if ((tok[ewIdx][0] != 'E' && tok[ewIdx][0] != 'W') || tok[ewIdx][1] != '\0') {
+      return false;
+    }
+
+    int totalSats = 0;
+    for (int i = 1; i < nsIdx - 1; i++) {
+      if (tok[i][0]) {
+        int s = atoi(tok[i]);
+        if (s > 0) { totalSats += s; }
+      }
+    }
+
+    double dlat = parseA76xxCoord(tok[nsIdx - 1], tok[nsIdx][0]);
+    double dlon = parseA76xxCoord(tok[nsIdx + 1], tok[ewIdx][0]);
+    if ((dlat == 0.0 && dlon == 0.0) ||
+        dlat < -90.0 || dlat > 90.0 || dlon < -180.0 || dlon > 180.0) {
+      return false;
+    }
+
+    const char* dateStr = tok[ewIdx + 1];  // ddmmyy
+    const char* timeStr = tok[ewIdx + 2];  // hhmmss.ss
+    int iday = 0, imonth = 0, iyear = 0, ihour = 0, imin = 0, isec = 0;
+    if (strlen(dateStr) >= 6) {
+      iday   = (dateStr[0] - '0') * 10 + (dateStr[1] - '0');
+      imonth = (dateStr[2] - '0') * 10 + (dateStr[3] - '0');
+      iyear  = 2000 + atoi(dateStr + 4);
+    }
+    if (strlen(timeStr) >= 6) {
+      ihour = (timeStr[0] - '0') * 10 + (timeStr[1] - '0');
+      imin  = (timeStr[2] - '0') * 10 + (timeStr[3] - '0');
+      isec  = (timeStr[4] - '0') * 10 + (timeStr[5] - '0');
+    }
+
+    float ialt   = tok[ewIdx + 3][0] ? static_cast<float>(strtod(tok[ewIdx + 3], nullptr)) : 0.0f;
+    float ispeed = tok[ewIdx + 4][0] ? static_cast<float>(strtod(tok[ewIdx + 4], nullptr)) : 0.0f;  // knots
+    float ipdop  = (ewIdx + 6 < n && tok[ewIdx + 6][0]) ? static_cast<float>(strtod(tok[ewIdx + 6], nullptr)) : 0.0f;
+
+    if (lat) *lat = static_cast<float>(dlat);
+    if (lon) *lon = static_cast<float>(dlon);
+    if (speed) *speed = ispeed;
+    if (alt) *alt = ialt;
+    if (vsat) *vsat = totalSats;
+    if (usat) *usat = totalSats;
+    if (accuracy) *accuracy = ipdop;
+    if (year) *year = iyear;
+    if (month) *month = imonth;
+    if (day) *day = iday;
+    if (hour) *hour = ihour;
+    if (minute) *minute = imin;
+    if (second) *second = isec;
+    return true;
+  }
 
   /*
    * Time functions

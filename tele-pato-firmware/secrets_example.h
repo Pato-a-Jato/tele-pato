@@ -14,9 +14,9 @@
 // Deve ser igual ao nome da Thing e permitido em iot:Connect.
 #define AWS_IOT_THING_NAME "NOME_DA_THING"
 
-// Topico concreto de publicacao PJ v2 (sem curingas + ou #).
+// Topico concreto de publicacao PJ v3 unificado (sem curingas + ou #).
 // Deve corresponder ao recurso permitido em iot:Publish na policy.
-#define MQTT_TOPIC_TELEMETRIA_AWS "patoajato/dev/v1/popygua/SEU_TOPICO"
+#define MQTT_TOPIC_TELEMETRIA_AWS "NOME_DA_THING/telemetria"
 
 // ===== CERTIFICADOS PEM =====
 // Cole os PEMs completos. Preserve as linhas BEGIN/END originais.

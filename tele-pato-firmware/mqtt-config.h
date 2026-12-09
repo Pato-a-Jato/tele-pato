@@ -5,9 +5,17 @@
 #include <Arduino.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "protocolo-pj.h"
 
-// Inicializa o A7670E, registra na rede celular e conecta ao APN.
+// Inicializa o modem celular, registra na rede e conecta ao APN.
 bool inicializarModem();
+
+// Habilita a antena ativa e o receptor GNSS do modem (chamar apos inicializarModem).
+bool inicializarGPS();
+
+// Consulta o GNSS via AT+CGNSINF; retorna true apenas com fix valido.
+// Deve ser chamada exclusivamente pela task MQTT_TX (mesma dona da SerialAT).
+bool lerGPS(DadosGPS &saida);
 
 // Associa os certificados ja provisionados e configura o PubSubClient.
 bool configurarMQTT();
@@ -18,7 +26,7 @@ bool conectarMQTT();
 // Informa se o cliente MQTT esta conectado.
 bool mqttConectado();
 
-// Publica um payload binario (por exemplo, um pacote PJ v2).
+// Publica um payload binario de telemetria (pacote PJ v3 de 62 bytes).
 bool publicarMQTTBinario(const uint8_t *payload, size_t tamanho);
 
 // Deve ser chamada frequentemente pela unica task responsavel pelo MQTT.
