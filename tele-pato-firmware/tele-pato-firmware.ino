@@ -31,9 +31,9 @@ volatile uint32_t mqttUltimaDuracaoLoopMs = 0;
 volatile uint32_t mqttMaiorDuracaoLoopMs = 0;
 
 // 1 = simula amostras PJ v2 sem MCP2515; 0 = leitura real via MCP2515
-#define SIMULAR_CAN 1
+#define SIMULAR_CAN 0
 // 1 = simula trajeto GPS sem sinal de satelite; 0 = leitura real via GNSS do modem
-#define SIMULAR_GPS 1
+#define SIMULAR_GPS 0
 
 #define CAN_INT_PIN 32
 const int SPI_CS_PIN = 13;
@@ -73,7 +73,7 @@ volatile uint32_t canFalhasFila = 0;
 uint32_t bootId = 0;
 uint32_t sequenceNumber = 0;
 
-#define MQTT_PUBLISH_INTERVAL_MS 5000
+#define MQTT_PUBLISH_INTERVAL_MS 1000
 
 typedef struct {
   uint32_t sequencia;
