@@ -73,7 +73,7 @@ volatile uint32_t canFalhasFila = 0;
 uint32_t bootId = 0;
 uint32_t sequenceNumber = 0;
 
-#define MQTT_PUBLISH_INTERVAL_MS 5000
+#define MQTT_PUBLISH_INTERVAL_MS 1000
 
 typedef struct {
   uint32_t sequencia;
